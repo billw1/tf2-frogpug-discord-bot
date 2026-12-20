@@ -1,0 +1,66 @@
+"""Unit tests for split .env (secrets) + settings.toml (configuration) loading."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from tf2_pug_bot.config import BotConfig
+
+
+def test_load_split_env_and_settings_toml(tmp_path: Path, monkeypatch) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "DISCORD_TOKEN=secret_discord_token\nSERVEME_API_KEY=secret_serveme_key\n",
+        encoding="utf-8",
+    )
+
+    settings_file = tmp_path / "settings.toml"
+    settings_file.write_text(
+        """
+[discord]
+pug_channel_id = 111222333
+lobby_voice_channel_id = 0
+
+[roles]
+tadpole = "Newbie"
+experienced = "Vet"
+class_ban_prefix = "🚫"
+
+[pug]
+team_size = 3
+maps = ["pl_upward_f12", "koth_product_final"]
+
+[timers]
+ready_up = 90
+draft_pick = 75
+
+[serveme]
+tournament_readymode = 1
+reuse_server = false
+
+[dev]
+dev_mode = true
+mock_serveme = true
+""".strip(),
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("DISCORD_TOKEN", raising=False)
+    monkeypatch.delenv("SERVEME_API_KEY", raising=False)
+
+    cfg = BotConfig.load(env_path=env_file, settings_path=settings_file)
+    assert cfg.discord_token == "secret_discord_token"
+    assert cfg.serveme_api_key == "secret_serveme_key"
+    assert cfg.pug_channel_id == 111222333
+    assert cfg.lobby_voice_channel_id is None
+    assert cfg.tadpole_role_name == "Newbie"
+    assert cfg.experienced_role_name == "Vet"
+    assert cfg.class_ban_role_prefix == "🚫"
+    assert cfg.team_size == 3
+    assert cfg.map_pool == ("pl_upward_f12", "koth_product_final")
+    assert cfg.ready_up_timeout == 90
+    assert cfg.draft_pick_timeout == 75
+    assert cfg.tournament_readymode == 1
+    assert cfg.reuse_server is False
+    assert cfg.dev_mode is True
+    assert cfg.mock_serveme is True

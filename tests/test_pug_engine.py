@@ -1,0 +1,483 @@
+"""Unit tests for the TF2 Highlander PUG state machine and history store."""
+
+from __future__ import annotations
+
+import random
+from pathlib import Path
+
+import pytest
+
+from tf2_pug_bot.pug.engine import PugError, PugSession
+from tf2_pug_bot.pug.history import PugHistoryStore
+from tf2_pug_bot.pug.models import (
+    Player,
+    PugMode,
+    PugPhase,
+    TF2Class,
+    parse_class_ban_role,
+)
+
+
+def _make_players(
+    count: int, overrides: dict[int, dict] | None = None
+) -> list[Player]:
+    overrides = overrides or {}
+    players: list[Player] = []
+    for uid in range(1, count + 1):
+        extra = overrides.get(uid, {})
+        players.append(Player(user_id=uid, display_name=f"Player{uid}", **extra))
+    return players
+
+
+def _advance_to_mode_vote(session: PugSession, players: list[Player]) -> None:
+    for p in players:
+        session.add_player(p)
+    assert session.phase == PugPhase.READY_UP
+    for p in players:
+        session.mark_ready(p.user_id)
+    assert session.phase == PugPhase.MODE_VOTE
+
+
+def test_parse_class_ban_roles() -> None:
+    assert parse_class_ban_role("⛔scout") == TF2Class.SCOUT
+    assert parse_class_ban_role("⛔Demo") == TF2Class.DEMOMAN
+    assert parse_class_ban_role("⛔DEMOMAN") == TF2Class.DEMOMAN
+    assert parse_class_ban_role("⛔engie") == TF2Class.ENGINEER
+    assert parse_class_ban_role("⛔med") == TF2Class.MEDIC
+    assert parse_class_ban_role("⛔ sniper") == TF2Class.SNIPER
+    assert parse_class_ban_role("Tadpole") is None
+    assert parse_class_ban_role("⛔unknown") is None
+
+
+def test_queue_and_ready_timeout_drops_only_unready() -> None:
+    session = PugSession(team_size=2)
+    players = _make_players(4)
+    for p in players:
+        session.add_player(p)
+    assert session.phase == PugPhase.READY_UP
+
+    session.mark_ready(1)
+    session.mark_ready(2)
+    dropped = session.resolve_ready_timeout()
+
+    assert session.phase == PugPhase.QUEUE
+    assert {p.user_id for p in dropped} == {3, 4}
+    assert set(session.players.keys()) == {1, 2}
+
+
+def test_mode_vote_tie_defaults_to_unrestricted() -> None:
+    session = PugSession(team_size=2)
+    players = _make_players(4)
+    _advance_to_mode_vote(session, players)
+
+    session.cast_mode_vote(1, PugMode.RESTRICTED)
+    session.cast_mode_vote(2, PugMode.UNRESTRICTED)
+    session.cast_mode_vote(3, PugMode.RESTRICTED)
+    phase = session.cast_mode_vote(4, PugMode.UNRESTRICTED)
+
+    assert phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert session.mode == PugMode.UNRESTRICTED
+
+
+def test_mode_vote_early_majority_restricted() -> None:
+    session = PugSession(team_size=2)
+    players = _make_players(4)
+    _advance_to_mode_vote(session, players)
+
+    session.cast_mode_vote(1, PugMode.RESTRICTED)
+    session.cast_mode_vote(2, PugMode.RESTRICTED)
+    # 3 out of 4 is strict majority
+    phase = session.cast_mode_vote(3, PugMode.RESTRICTED)
+
+    assert phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert session.mode == PugMode.RESTRICTED
+
+
+def test_captain_volunteer_and_random_fallback() -> None:
+    session = PugSession(team_size=2)
+    players = _make_players(4)
+    _advance_to_mode_vote(session, players)
+    session.finalize_mode_vote()
+
+    # Only 1 volunteer; second should be filled randomly
+    session.volunteer_captain(2)
+    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
+    blu_cap, red_cap = session.finalize_captains(rng=random.Random(42))
+
+    assert session.phase == PugPhase.CAPTAIN_CLASS_PICK
+    assert 2 in {blu_cap.user_id, red_cap.user_id}
+    assert {blu_cap.user_id, red_cap.user_id}.issubset({1, 2, 3, 4})
+    assert len(session.unpicked_ids) == 2
+
+
+def test_tadpole_cannot_volunteer_and_lower_tier_captain_gets_first_pick() -> None:
+    # 1 = Experienced, 2 = Neither (lower tier), 3 = Tadpole, 4 = Regular
+    session = PugSession(team_size=2)
+    players = _make_players(
+        4,
+        overrides={
+            1: {"is_experienced": True},
+            2: {},
+            3: {"is_tadpole": True},
+        },
+    )
+    _advance_to_mode_vote(session, players)
+    session.finalize_mode_vote()
+
+    # Tadpole cannot volunteer as captain
+    with pytest.raises(PugError):
+        session.volunteer_captain(3)
+
+    # Experienced (1) volunteers first, Neither (2) volunteers second ->
+    # lower-tier captain (2) MUST get BLU (first pick)!
+    session.volunteer_captain(1)
+    session.volunteer_captain(2, rng=random.Random(99))
+    assert session.blu.captain_id == 2
+    assert session.red.captain_id == 1
+
+
+def test_same_tier_captains_randomize_first_pick() -> None:
+    blu_winners: set[int] = set()
+    for seed in range(20):
+        session = PugSession(team_size=2)
+        players = _make_players(
+            4,
+            overrides={1: {"is_experienced": True}, 2: {"is_experienced": True}},
+        )
+        _advance_to_mode_vote(session, players)
+        session.finalize_mode_vote()
+        session.volunteer_captain(1)
+        session.volunteer_captain(2, rng=random.Random(seed))
+        assert session.blu.captain_id is not None
+        blu_winners.add(session.blu.captain_id)
+    assert blu_winners == {1, 2}
+
+
+def test_restricted_captain_cannot_pick_banned_class() -> None:
+    session = PugSession(team_size=2)
+    players = _make_players(
+        4,
+        overrides={
+            1: {"is_experienced": True, "banned_classes": frozenset({TF2Class.SCOUT, TF2Class.SNIPER})},
+            2: {"is_experienced": True},
+            3: {"is_tadpole": True},
+        },
+    )
+    _advance_to_mode_vote(session, players)
+    session.cast_mode_vote(1, PugMode.RESTRICTED)
+    session.cast_mode_vote(2, PugMode.RESTRICTED)
+    session.cast_mode_vote(3, PugMode.RESTRICTED)
+    assert session.mode == PugMode.RESTRICTED
+
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    assert session.phase == PugPhase.CAPTAIN_CLASS_PICK
+
+    # Captain 1 is banned from Scout (which a Tadpole can play), so Scout is blocked
+    with pytest.raises(PugError):
+        session.pick_captain_class(1, TF2Class.SCOUT)
+    # Sniper cannot be played by Tadpoles (default rules), so Captain 1 CAN pick Sniper!
+    session.pick_captain_class(1, TF2Class.SNIPER)
+    session.pick_captain_class(2, TF2Class.PYRO)
+
+    assert session.phase == PugPhase.DRAFT_PLAYER_PICK
+
+
+def test_tadpole_demo_sniper_ban_applies_in_unrestricted_too() -> None:
+    session = PugSession(team_size=2)
+    players = _make_players(4, overrides={3: {"is_tadpole": True}})
+    _advance_to_mode_vote(session, players)
+    session.finalize_mode_vote()  # tie -> UNRESTRICTED
+    assert session.mode == PugMode.UNRESTRICTED
+
+    session.volunteer_captain(1)
+    session.volunteer_captain(2, rng=random.Random(0))
+    session.pick_captain_class(1, TF2Class.SOLDIER)
+    session.pick_captain_class(2, TF2Class.SOLDIER)
+
+    active_cap = session.active_team.captain_id
+    assert active_cap is not None
+    session.draft_player(active_cap, 3)
+
+    with pytest.raises(PugError):
+        session.pick_drafted_class(3, TF2Class.SNIPER)
+    with pytest.raises(PugError):
+        session.pick_drafted_class(3, TF2Class.DEMOMAN)
+    session.pick_drafted_class(3, TF2Class.SCOUT)
+
+
+def test_restricted_draft_priority_and_dynamic_tadpole_class_bans() -> None:
+    # 3v3 (6 players):
+    # 1, 2 = Experienced captains
+    # 3 = Tadpole (must be picked first in Restricted)
+    # 4 = Previous-map Medic (must be picked second, after Tadpole)
+    # 5 = Non-Tadpole with ⛔scout and ⛔pyro
+    # 6 = Regular player
+    session = PugSession(team_size=3, prev_med_ids=frozenset({4}))
+    players = _make_players(
+        6,
+        overrides={
+            3: {"is_tadpole": True},
+            5: {"banned_classes": frozenset({TF2Class.SCOUT, TF2Class.PYRO})},
+        },
+    )
+    _advance_to_mode_vote(session, players)
+    for uid in (1, 2, 3, 4):
+        session.cast_mode_vote(uid, PugMode.RESTRICTED)
+    assert session.mode == PugMode.RESTRICTED
+
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    blu_cap = session.blu.captain_id
+    red_cap = session.red.captain_id
+    assert blu_cap is not None and red_cap is not None
+    session.pick_captain_class(blu_cap, TF2Class.SOLDIER)
+    session.pick_captain_class(red_cap, TF2Class.DEMOMAN)
+    assert session.phase == PugPhase.DRAFT_PLAYER_PICK
+    assert session.active_team.name == "BLU"
+
+    # Tier 1: Only Tadpole (3) can be drafted first
+    with pytest.raises(PugError):
+        session.draft_player(blu_cap, 4)
+    session.draft_player(blu_cap, 3)
+    assert session.phase == PugPhase.DRAFT_CLASS_PICK
+
+    # Tadpole (3) picks Scout on BLU
+    session.pick_drafted_class(3, TF2Class.SCOUT)
+    assert session.phase == PugPhase.DRAFT_PLAYER_PICK
+    assert session.active_team.name == "RED"  # XYXYXY flip!
+
+    # Tier 2: Previous-map Medic (4) must be picked next
+    with pytest.raises(PugError):
+        session.draft_player(red_cap, 5)
+    session.draft_player(red_cap, 4)
+    session.pick_drafted_class(4, TF2Class.HEAVY)
+    assert session.active_team.name == "BLU"
+
+    # Tier 3: Remaining players (5, 6). BLU picks 6 -> 5 is auto-drafted to RED!
+    session.draft_player(blu_cap, 6)
+    session.pick_drafted_class(6, TF2Class.MEDIC)
+    assert session.active_team.name == "RED"
+    assert session.phase == PugPhase.DRAFT_CLASS_PICK
+    assert session.pending_player_id == 5
+
+    # On RED, Scout is open AND a Tadpole is playing Scout on BLU -> 5 CANNOT pick Scout!
+    with pytest.raises(PugError):
+        session.pick_drafted_class(5, TF2Class.SCOUT)
+    # Pyro is NOT played by any Tadpole, so 5 CAN pick Pyro even though they have ⛔pyro!
+    session.pick_drafted_class(5, TF2Class.PYRO)
+
+    assert session.phase == PugPhase.MAP_VOTE
+    assert session.medic_user_ids() == [6]
+
+
+def test_captain_override_on_draft_class_pick() -> None:
+    session = PugSession(team_size=2)
+    players = _make_players(4)
+    _advance_to_mode_vote(session, players)
+    session.finalize_mode_vote()
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    blu_cap = session.blu.captain_id
+    assert blu_cap is not None
+    session.pick_captain_class(1, TF2Class.SCOUT)
+    session.pick_captain_class(2, TF2Class.SCOUT)
+
+    session.draft_player(blu_cap, 3)
+    # Captain cannot override before timeout
+    with pytest.raises(PugError):
+        session.pick_drafted_class(blu_cap, TF2Class.MEDIC, allow_captain_override=False)
+    # Captain CAN override once timeout unlocks it
+    session.pick_drafted_class(blu_cap, TF2Class.MEDIC, allow_captain_override=True)
+    assert session.blu.class_of(3) == TF2Class.MEDIC
+
+
+def test_map_vote_and_tie_break() -> None:
+    session = PugSession(team_size=2)
+    players = _make_players(4)
+    _advance_to_mode_vote(session, players)
+    session.finalize_mode_vote()
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    blu_cap = session.blu.captain_id
+    assert blu_cap is not None
+    session.pick_captain_class(1, TF2Class.SCOUT)
+    session.pick_captain_class(2, TF2Class.SCOUT)
+    session.draft_player(blu_cap, 3)
+    session.pick_drafted_class(3, TF2Class.MEDIC)
+    # Player 4 is the only remaining unpicked player -> auto-drafted to RED
+    assert session.phase == PugPhase.DRAFT_CLASS_PICK
+    assert session.pending_player_id == 4
+    session.pick_drafted_class(4, TF2Class.MEDIC)
+    assert session.phase == PugPhase.MAP_VOTE
+
+    session.cast_map_vote(1, "pl_upward_f12")
+    session.cast_map_vote(2, "koth_product_final")
+    session.cast_map_vote(3, "pl_upward_f12")
+    phase = session.cast_map_vote(4, "koth_product_final", rng=random.Random(1))
+
+    assert phase == PugPhase.BOOKING
+    assert session.selected_map in {"pl_upward_f12", "koth_product_final"}
+
+
+def test_map_vote_ends_early_on_strict_majority() -> None:
+    session = PugSession(team_size=2)
+    players = _make_players(4)
+    _advance_to_mode_vote(session, players)
+    session.finalize_mode_vote()
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    blu_cap = session.blu.captain_id
+    assert blu_cap is not None
+    session.pick_captain_class(1, TF2Class.SCOUT)
+    session.pick_captain_class(2, TF2Class.SCOUT)
+    session.draft_player(blu_cap, 3)
+    session.pick_drafted_class(3, TF2Class.MEDIC)
+    assert session.pending_player_id == 4
+    session.pick_drafted_class(4, TF2Class.MEDIC)
+
+    session.cast_map_vote(1, "pl_upward_f12")
+    session.cast_map_vote(2, "pl_upward_f12")
+    # 3 out of 4 is strict majority -> transitions immediately without waiting for player 4
+    phase = session.cast_map_vote(3, "pl_upward_f12")
+    assert phase == PugPhase.BOOKING
+    assert session.selected_map == "pl_upward_f12"
+
+
+def test_history_store_roundtrip(tmp_path: Path) -> None:
+    store = PugHistoryStore(tmp_path / "history.json")
+    assert store.get_prev_med_ids(12345) == set()
+
+    store.set_prev_med_ids(12345, [10, 20, 10])
+    reloaded = PugHistoryStore(tmp_path / "history.json")
+    assert reloaded.get_prev_med_ids(12345) == {10, 20}
+
+
+def test_decline_ready_removes_player_and_reopens_queue() -> None:
+    session = PugSession(team_size=2)
+    players = _make_players(4)
+    for p in players:
+        session.add_player(p)
+    assert session.phase == PugPhase.READY_UP
+
+    session.mark_ready(1)
+    removed = session.decline_ready(3)
+    assert removed.user_id == 3
+    assert session.phase == PugPhase.QUEUE
+    assert set(session.players.keys()) == {1, 2, 4}
+    assert session.ready_ids == set()
+
+
+def test_auto_draft_player_priority_order() -> None:
+    # Unrestricted mode: auto-draft should pick Experienced -> Neither -> Tadpole
+    session = PugSession(team_size=3)
+    players = _make_players(
+        6,
+        overrides={
+            3: {"is_tadpole": True},
+            4: {},  # neither
+            5: {"is_experienced": True},
+            6: {"is_tadpole": True},
+        },
+    )
+    _advance_to_mode_vote(session, players)
+    session.finalize_mode_vote()  # UNRESTRICTED
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    session.pick_captain_class(1, TF2Class.SCOUT)
+    session.pick_captain_class(2, TF2Class.SCOUT)
+
+    rng = random.Random(7)
+    # 1st auto-pick: Experienced (5)
+    p1 = session.auto_draft_player(rng=rng)
+    assert p1.user_id == 5
+    session.pick_drafted_class(5, TF2Class.SOLDIER)
+
+    # 2nd auto-pick: Neither (4)
+    p2 = session.auto_draft_player(rng=rng)
+    assert p2.user_id == 4
+    session.pick_drafted_class(4, TF2Class.SOLDIER)
+
+    # 3rd auto-pick: Tadpole (3 or 6)
+    p3 = session.auto_draft_player(rng=rng)
+    assert p3.user_id in {3, 6}
+
+
+def test_auto_draft_player_respects_restricted_tadpole_priority() -> None:
+    session = PugSession(team_size=2)
+    players = _make_players(
+        4,
+        overrides={
+            3: {"is_tadpole": True},
+            4: {"is_experienced": True},
+        },
+    )
+    _advance_to_mode_vote(session, players)
+    for uid in (1, 2, 3):
+        session.cast_mode_vote(uid, PugMode.RESTRICTED)
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    session.pick_captain_class(1, TF2Class.SCOUT)
+    session.pick_captain_class(2, TF2Class.SCOUT)
+
+    # Even though 4 is Experienced, Restricted mode forces Tadpole (3) first
+    chosen = session.auto_draft_player(rng=random.Random(1))
+    assert chosen.user_id == 3
+
+
+def test_full_9v9_last_pick_auto_assigns_team_and_class() -> None:
+    session = PugSession(team_size=9)
+    players = _make_players(18)
+    _advance_to_mode_vote(session, players)
+    session.finalize_mode_vote()
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    session.pick_captain_class(1, TF2Class.SCOUT)
+    session.pick_captain_class(2, TF2Class.SCOUT)
+
+    remaining_classes = [c for c in TF2Class if c != TF2Class.SCOUT]
+    # Picks 1..14 (7 more per team -> each team ends up with 8 classes, 1 open class each)
+    for idx in range(14):
+        cap_id = session.active_team.captain_id
+        assert cap_id is not None
+        target_id = session.unpicked_ids[0]
+        phase = session.draft_player(cap_id, target_id)
+        assert phase == PugPhase.DRAFT_CLASS_PICK
+        cls = remaining_classes[idx // 2]
+        session.pick_drafted_class(target_id, cls)
+
+    # Now 2 unpicked players left (17 & 18) and 1 open class left on BLU & RED (Spy)
+    assert len(session.unpicked_ids) == 2
+    assert session.blu.open_classes() == [TF2Class.SPY]
+    assert session.red.open_classes() == [TF2Class.SPY]
+
+    # BLU captain drafts player 17 -> auto-assigned BLU Spy AND player 18 auto-assigned RED Spy -> MAP_VOTE!
+    assert session.blu.captain_id is not None
+    phase = session.draft_player(session.blu.captain_id, 17)
+    assert phase == PugPhase.MAP_VOTE
+    assert session.blu.class_of(17) == TF2Class.SPY
+    assert session.red.class_of(18) == TF2Class.SPY
+    assert session.unpicked_ids == []
+
+
+def test_auto_pick_marks_dice_and_auto_picks_drafted_class() -> None:
+    session = PugSession(team_size=2)
+    players = _make_players(4, overrides={3: {"is_experienced": True}})
+    _advance_to_mode_vote(session, players)
+    session.finalize_mode_vote()
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    session.pick_captain_class(1, TF2Class.SCOUT)
+    session.pick_captain_class(2, TF2Class.SCOUT)
+
+    # Captain times out -> auto-draft player 3 (marked in auto_picked_ids)
+    picked = session.auto_draft_player(rng=random.Random(1))
+    assert picked.user_id == 3
+    assert 3 in session.auto_picked_ids
+
+    # Both player 3 and captain override time out -> auto-pick a legal class
+    player, cls = session.auto_pick_drafted_class(rng=random.Random(1))
+    assert player.user_id == 3
+    assert cls != TF2Class.SCOUT
+    assert session.blu.class_of(3) == cls
+    assert 3 in session.auto_picked_ids

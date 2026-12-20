@@ -1,0 +1,114 @@
+"""Unit tests for PugCog task cancellation safety."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from unittest.mock import MagicMock
+
+from tf2_pug_bot.bot.pug_cog import ChannelPugState, PugCog, is_stale_pug_message
+from tf2_pug_bot.config import BotConfig
+from tf2_pug_bot.pug.engine import PugSession
+from tf2_pug_bot.pug.history import PugHistoryStore
+from tf2_pug_bot.serveme.client import ServemeClient
+from tf2_pug_bot.serveme.rcon import SourceRconClient
+
+
+async def test_cancel_timer_and_monitor_do_not_self_cancel(tmp_path: Path) -> None:
+    cog = PugCog(
+        bot=MagicMock(),
+        config=BotConfig(),
+        serveme=ServemeClient(api_key=""),
+        rcon=SourceRconClient(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+    state = ChannelPugState(session=PugSession(team_size=2))
+    completed = False
+
+    async def timer_coro() -> None:
+        nonlocal completed
+        cog._cancel_timer(state)
+        # If the task cancelled itself, this await would raise CancelledError!
+        await asyncio.sleep(0)
+        completed = True
+
+    state.timer_task = asyncio.create_task(timer_coro())
+    await state.timer_task
+    assert completed is True
+
+    monitor_completed = False
+
+    async def monitor_coro() -> None:
+        nonlocal monitor_completed
+        cog._cancel_monitor(state)
+        await asyncio.sleep(0)
+        monitor_completed = True
+
+    state.monitor_task = asyncio.create_task(monitor_coro())
+    await state.monitor_task
+    assert monitor_completed is True
+
+
+def test_is_stale_pug_message_preserves_finished_archives() -> None:
+    bot_id = 999
+
+    def _fake_msg(author_id: int, title: str | None, has_components: bool = False):
+        msg = MagicMock()
+        msg.author.id = author_id
+        msg.components = [MagicMock()] if has_components else []
+        if title is not None:
+            embed = MagicMock()
+            embed.title = title
+            msg.embeds = [embed]
+        else:
+            msg.embeds = []
+        return msg
+
+    # Finished archive messages MUST be preserved
+    assert (
+        is_stale_pug_message(
+            _fake_msg(bot_id, "🏁 Finished — pl_upward_f12 (🔓 Unrestricted)"),
+            bot_id,
+        )
+        is False
+    )
+    # Other users' messages or plain text messages MUST be preserved
+    assert is_stale_pug_message(_fake_msg(123, "Highlander PUG (0/18)"), bot_id) is False
+    assert is_stale_pug_message(_fake_msg(bot_id, None), bot_id) is False
+
+    # Stale active / cancelled messages MUST be cleaned up
+    assert is_stale_pug_message(_fake_msg(bot_id, "Highlander PUG (3/18)", True), bot_id) is True
+    assert is_stale_pug_message(_fake_msg(bot_id, "Draft — 🔒 Restricted", True), bot_id) is True
+    assert is_stale_pug_message(_fake_msg(bot_id, "Live — koth_product_final (🔓 Unrestricted)", True), bot_id) is True
+    assert is_stale_pug_message(_fake_msg(bot_id, "PUG Cancelled", False), bot_id) is True
+
+
+def test_cli_timer_bar_and_draft_class_hints() -> None:
+    from tf2_pug_bot.bot.embeds import format_draft_class_hints, format_timer_bar
+    from tf2_pug_bot.pug.models import Player, PugMode, TF2Class
+
+    assert format_timer_bar(1060, 60, now=1000) == "`[████████████]` <t:1060:R>"
+    assert format_timer_bar(1060, 60, now=1030) == "`[██████░░░░░░]` <t:1060:R>"
+    assert format_timer_bar(1060, 60, now=1060) == "`[░░░░░░░░░░░░]` <t:1060:R>"
+
+    # Restricted PUG: Tadpole picked Pyro; BLU already took Soldier; Player has ⛔scout, ⛔pyro, ⛔soldier
+    session = PugSession(team_size=3)
+    session.mode = PugMode.RESTRICTED
+    tad = Player(10, "Tad", is_tadpole=True)
+    cap = Player(1, "Cap", is_experienced=True)
+    candidate = Player(
+        2,
+        "Main",
+        is_experienced=True,
+        banned_classes=frozenset({TF2Class.SCOUT, TF2Class.PYRO, TF2Class.SOLDIER}),
+    )
+    session.blu.roster[TF2Class.SOLDIER] = cap
+    session.red.roster[TF2Class.PYRO] = tad
+    session.active_team_name = "BLU"
+
+    # Scout is open & unbanned -> ⭐ Scout; Pyro is Tadpole-banned -> ⛔ Pyro; Soldier already taken on BLU -> hidden!
+    assert format_draft_class_hints(candidate, session) == "⭐ Scout · ⛔ Pyro"
+
+    # Unrestricted PUG: Pyro is NOT banned, so both open strong classes (Pyro, Scout) show as ⭐
+    session.mode = PugMode.UNRESTRICTED
+    assert format_draft_class_hints(candidate, session) == "⭐ Pyro, Scout"

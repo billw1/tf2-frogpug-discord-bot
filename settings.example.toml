@@ -1,0 +1,63 @@
+# TF2 Highlander PUG Bot settings
+# Secrets (DISCORD_TOKEN, SERVEME_API_KEY) stay in .env.
+
+[discord]
+# Set to 0 to leave unset. Copy channel IDs via Discord Developer Mode.
+pug_channel_id = 0
+lobby_voice_channel_id = 0
+blu_voice_channel_id = 0
+red_voice_channel_id = 0
+
+[roles]
+tadpole = "Tadpole"
+experienced = "Experienced"
+class_ban_prefix = "⛔"
+
+[pug]
+# 9 = full Highlander (9v9). Lower to 1-3 for quick local testing.
+team_size = 9
+maps = [
+    "cp_steel_f12",
+    "koth_ashville_final1",
+    "koth_cascade_rc1a",
+    "koth_product_final",
+    "koth_proot_b6c-alt2",
+    "pl_swiftwater_final1",
+    "pl_upward_f12",
+    "pl_vigil_rc10",
+]
+
+[timers]
+# All durations are in seconds.
+ready_up = 180
+mode_vote = 30
+captain_volunteer = 60
+draft_pick = 120
+class_pick = 45
+map_vote = 30
+
+[serveme]
+base_url = "https://au.serveme.tf"
+# Optional substring to prefer a specific server location/name
+preferred_server_prefix = ""
+hl_stopwatch_config = "ozfortress_hl_stopwatch"
+hl_koth_config = "ozfortress_hl_koth"
+# Leave blank to let the Ozfortress config load its own whitelist
+hl_whitelist_keyword = ""
+# 0 = classic team F4 ready-up (recommended), 1 = individual per-player F4
+tournament_readymode = 0
+# true = keep the server alive between PUGs and switch maps via RCON;
+# false = release the server when each PUG ends and book a fresh one each time
+reuse_server = true
+
+[match_monitor]
+poll_interval = 30
+start_grace_seconds = 300
+end_min_players = 2
+end_consecutive_checks = 2
+
+[dev]
+# dev_mode = true enables /pug sim_fill for solo testing
+dev_mode = false
+# mock_serveme = true simulates server booking without calling au.serveme.tf
+mock_serveme = false

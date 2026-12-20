@@ -1,0 +1,331 @@
+"""Concise Discord embed builders for every phase of a TF2 Highlander PUG."""
+
+from __future__ import annotations
+
+import time
+
+import discord
+
+from tf2_pug_bot.pug.engine import PugSession
+from tf2_pug_bot.pug.models import Player, PugMode, PugPhase, Team, TF2Class
+
+QUEUE_LEGEND = "🐸 = Tadpole • 🎖️ = Experienced • 🛡️ = Med Priority"
+
+
+def format_timer_bar(
+    deadline_ts: int | None,
+    total_seconds: int | None,
+    *,
+    now: float | None = None,
+    width: int = 12,
+) -> str:
+    """Render a monospace CLI progress bar paired with Discord's relative timestamp."""
+    if not deadline_ts:
+        return ""
+    if not total_seconds or total_seconds <= 0:
+        return f"⏱️ <t:{deadline_ts}:R>"
+    current = time.time() if now is None else now
+    remaining = max(0.0, deadline_ts - current)
+    ratio = min(1.0, remaining / total_seconds)
+    filled = round(ratio * width)
+    bar = f"{'█' * filled}{'░' * (width - filled)}"
+    return f"`[{bar}]` <t:{deadline_ts}:R>"
+
+
+def _mention_or_name(user_id: int | None, session: PugSession) -> str:
+    if user_id is None:
+        return "—"
+    if user_id < 0:
+        player = session.players.get(user_id)
+        return f"**{player.display_name}**" if player else f"**Sim#{abs(user_id)}**"
+    return f"<@{user_id}>"
+
+
+def format_draft_class_hints(player: Player, session: PugSession) -> str:
+    """Format compact ⭐ (strong open class) and ⛔ (active Tadpole ban) hints for drafting."""
+    if player.is_tadpole or not player.banned_classes:
+        return ""
+
+    active_bans: set[TF2Class] = (
+        set(player.banned_classes) & session.tadpole_classes_played()
+        if session.mode == PugMode.RESTRICTED
+        else set()
+    )
+    open_classes = set(session.active_team.open_classes())
+    strong_open = (set(player.banned_classes) - active_bans) & open_classes
+
+    parts: list[str] = []
+    if strong_open:
+        names = ", ".join(c.value for c in sorted(strong_open, key=lambda c: c.value))
+        parts.append(f"⭐ {names}")
+    if active_bans:
+        names = ", ".join(c.value for c in sorted(active_bans, key=lambda c: c.value))
+        parts.append(f"⛔ {names}")
+    return " · ".join(parts)
+
+
+def _format_player_tag(
+    player: Player, session: PugSession, *, show_draft_hints: bool = False
+) -> str:
+    badges: list[str] = []
+    if player.is_tadpole:
+        badges.append("🐸")
+    if player.is_experienced:
+        badges.append("🎖️")
+    if session.is_med_immune(player.user_id):
+        badges.append("🛡️")
+    badge_str = f" {' '.join(badges)}" if badges else ""
+
+    hints = ""
+    if show_draft_hints:
+        hint_text = format_draft_class_hints(player, session)
+        if hint_text:
+            hints = f" ({hint_text})"
+    return f"{_mention_or_name(player.user_id, session)}{badge_str}{hints}"
+
+
+def _format_team_roster(team: Team, session: PugSession) -> str:
+    lines: list[str] = []
+    for cls in TF2Class:
+        player = team.roster.get(cls)
+        if player is not None:
+            icons = ""
+            if player.user_id == team.captain_id:
+                icons += " 👑"
+            if player.is_tadpole:
+                icons += " 🐸"
+            elif player.is_experienced:
+                icons += " 🎖️"
+            if player.user_id in session.auto_picked_ids:
+                icons += " 🎲"
+            lines.append(
+                f"**{cls.value}:** {_mention_or_name(player.user_id, session)}{icons}"
+            )
+        else:
+            lines.append(f"**{cls.value}:** —")
+    return "\n".join(lines)
+
+
+def _mode_badge(mode: PugMode) -> str:
+    return "🔒 Restricted" if mode == PugMode.RESTRICTED else "🔓 Unrestricted"
+
+
+def build_pug_embed(
+    session: PugSession,
+    *,
+    deadline_ts: int | None = None,
+    total_seconds: int | None = None,
+    captain_override_unlocked: bool = False,
+    status_note: str | None = None,
+    reused_server: bool = False,
+) -> discord.Embed:
+    """Build the live status embed for the current PUG phase."""
+    timer = format_timer_bar(deadline_ts, total_seconds)
+    footer_text = status_note
+
+    if session.phase == PugPhase.QUEUE:
+        embed = discord.Embed(
+            title=f"Highlander PUG ({len(session.players)}/{session.max_players})",
+            color=discord.Color.blurple(),
+        )
+        if session.players:
+            lines = [
+                f"{idx}. {_format_player_tag(p, session)}"
+                for idx, p in enumerate(session.players.values(), start=1)
+            ]
+            embed.add_field(name="Players", value="\n".join(lines), inline=False)
+        else:
+            embed.add_field(name="Players", value="*Empty*", inline=False)
+        footer_text = (
+            f"{QUEUE_LEGEND}\n{status_note}" if status_note else QUEUE_LEGEND
+        )
+
+    elif session.phase == PugPhase.READY_UP:
+        embed = discord.Embed(
+            title=f"Ready Up ({len(session.ready_ids)}/{session.max_players})",
+            description=timer or None,
+            color=discord.Color.gold(),
+        )
+        lines = [
+            f"{'✅' if p.user_id in session.ready_ids else '⏳'} {_mention_or_name(p.user_id, session)}"
+            for p in session.players.values()
+        ]
+        embed.add_field(name="Players", value="\n".join(lines), inline=False)
+
+    elif session.phase == PugPhase.MODE_VOTE:
+        desc = f"Ties → **Unrestricted**\n{timer}" if timer else "Ties → **Unrestricted**"
+        restricted, unrestricted = session.mode_vote_counts()
+        embed = discord.Embed(
+            title="Mode Vote",
+            description=desc,
+            color=discord.Color.teal(),
+        )
+        embed.add_field(name="🔒 Restricted", value=f"**{restricted}**", inline=True)
+        embed.add_field(name="🔓 Unrestricted", value=f"**{unrestricted}**", inline=True)
+
+    elif session.phase == PugPhase.CAPTAIN_VOLUNTEER:
+        desc = f"Random fill if under 2\n{timer}" if timer else "Random fill if under 2"
+        embed = discord.Embed(
+            title=f"Captains ({len(session.captain_volunteers)}/2) — {_mode_badge(session.mode)}",
+            description=desc,
+            color=discord.Color.orange(),
+        )
+        vols = (
+            "\n".join(
+                f"👑 {_mention_or_name(uid, session)}"
+                for uid in session.captain_volunteers
+            )
+            if session.captain_volunteers
+            else "*None yet*"
+        )
+        embed.add_field(name="Volunteers", value=vols, inline=False)
+
+    elif session.phase == PugPhase.CAPTAIN_CLASS_PICK:
+        desc = (
+            f"👑 **BLU:** {_mention_or_name(session.blu.captain_id, session)} • "
+            f"**RED:** {_mention_or_name(session.red.captain_id, session)}"
+        )
+        if timer:
+            desc += f"\n{timer}"
+        embed = discord.Embed(
+            title=f"Captain Class Pick — {_mode_badge(session.mode)}",
+            description=desc,
+            color=discord.Color.blue(),
+        )
+        embed.add_field(
+            name="🔵 BLU", value=_format_team_roster(session.blu, session), inline=True
+        )
+        embed.add_field(
+            name="🔴 RED", value=_format_team_roster(session.red, session), inline=True
+        )
+
+    elif session.phase in (PugPhase.DRAFT_PLAYER_PICK, PugPhase.DRAFT_CLASS_PICK):
+        team = session.active_team
+        if session.phase == PugPhase.DRAFT_PLAYER_PICK:
+            tier_label, _ = session.eligible_draft_players()
+            priority = f" • Priority: **{tier_label}**" if tier_label else ""
+            suffix = f"\n{timer}" if timer else ""
+            prompt = f"**{team.name}** ({_mention_or_name(team.captain_id, session)}) — pick a player{priority}{suffix}"
+            color = discord.Color.blue() if team.name == "BLU" else discord.Color.red()
+        else:
+            suffix = f"\n{timer}" if timer else ""
+            auto_badge = (
+                " 🎲"
+                if session.pending_player_id in session.auto_picked_ids
+                else ""
+            )
+            if captain_override_unlocked:
+                prompt = (
+                    f"{_mention_or_name(session.pending_player_id, session)}{auto_badge} → **{team.name}** "
+                    f"— captain override{suffix}"
+                )
+            else:
+                prompt = (
+                    f"{_mention_or_name(session.pending_player_id, session)}{auto_badge} → **{team.name}** "
+                    f"— pick class{suffix}"
+                )
+            color = discord.Color.purple()
+
+        embed = discord.Embed(
+            title=f"Draft — {_mode_badge(session.mode)}",
+            description=prompt,
+            color=color,
+        )
+        embed.add_field(
+            name="🔵 BLU", value=_format_team_roster(session.blu, session), inline=True
+        )
+        embed.add_field(
+            name="🔴 RED", value=_format_team_roster(session.red, session), inline=True
+        )
+
+        if session.mode == PugMode.RESTRICTED:
+            tad_classes = session.tadpole_classes_played()
+            if tad_classes:
+                tad_text = ", ".join(
+                    c.value for c in sorted(tad_classes, key=lambda c: c.value)
+                )
+                embed.add_field(
+                    name="🐸 Tadpole Classes", value=tad_text, inline=False
+                )
+
+        if session.unpicked_ids:
+            pool_lines = [
+                _format_player_tag(
+                    session.players[uid], session, show_draft_hints=True
+                )
+                for uid in session.unpicked_ids
+            ]
+            embed.add_field(
+                name=f"Pool ({len(session.unpicked_ids)})",
+                value="\n".join(pool_lines),
+                inline=False,
+            )
+
+    elif session.phase == PugPhase.MAP_VOTE:
+        embed = discord.Embed(
+            title=f"Map Vote — {_mode_badge(session.mode)}",
+            description=timer or None,
+            color=discord.Color.green(),
+        )
+        embed.add_field(
+            name="🔵 BLU", value=_format_team_roster(session.blu, session), inline=True
+        )
+        embed.add_field(
+            name="🔴 RED", value=_format_team_roster(session.red, session), inline=True
+        )
+
+    elif session.phase == PugPhase.BOOKING:
+        embed = discord.Embed(
+            title="Starting Server...",
+            description=f"Map: **`{session.selected_map}`**",
+            color=discord.Color.light_grey(),
+        )
+
+    elif session.phase == PugPhase.LIVE:
+        srv = session.server
+        reused_tag = " *(reused)*" if reused_server else ""
+        embed = discord.Embed(
+            title=f"Live — {session.selected_map} ({_mode_badge(session.mode)})",
+            description=(
+                f"**Server:** {srv.server_name if srv else 'N/A'}{reused_tag}\n"
+                "Connect info DM'd (or click **Connect** below)."
+            ),
+            color=discord.Color.brand_green(),
+        )
+        embed.add_field(
+            name="🔵 BLU", value=_format_team_roster(session.blu, session), inline=True
+        )
+        embed.add_field(
+            name="🔴 RED", value=_format_team_roster(session.red, session), inline=True
+        )
+
+    else:
+        embed = discord.Embed(
+            title="PUG Cancelled",
+            color=discord.Color.dark_grey(),
+        )
+
+    if footer_text:
+        embed.set_footer(text=footer_text)
+    return embed
+
+
+def build_finished_embed(
+    session: PugSession,
+    *,
+    reason: str,
+    returned_vc_count: int = 0,
+) -> discord.Embed:
+    """Build the archived embed replacing the Live PUG message once a match ends."""
+    embed = discord.Embed(
+        title=f"🏁 Finished — {session.selected_map} ({_mode_badge(session.mode)})",
+        description=reason,
+        color=discord.Color.dark_grey(),
+    )
+    embed.add_field(
+        name="🔵 BLU", value=_format_team_roster(session.blu, session), inline=True
+    )
+    embed.add_field(
+        name="🔴 RED", value=_format_team_roster(session.red, session), inline=True
+    )
+    return embed

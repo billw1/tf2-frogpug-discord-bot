@@ -1,0 +1,270 @@
+"""Configuration loader splitting secrets (.env) and settings (settings.toml)."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+
+DEFAULT_MAP_POOL: tuple[str, ...] = (
+    "cp_steel_f12",
+    "koth_ashville_final1",
+    "koth_cascade_rc1a",
+    "koth_product_final",
+    "koth_proot_b6c-alt2",
+    "pl_swiftwater_final1",
+    "pl_upward_f12",
+    "pl_vigil_rc10",
+)
+
+
+def _optional_int_env(name: str) -> int | None:
+    raw = os.getenv(name, "").strip()
+    return int(raw) if raw else None
+
+
+def _int_env(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    return int(raw) if raw else default
+
+
+def _bool_env(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _section_val(
+    toml_data: dict[str, Any], section: str, key: str
+) -> tuple[bool, Any]:
+    sec = toml_data.get(section)
+    if isinstance(sec, dict) and key in sec:
+        return True, sec[key]
+    return False, None
+
+
+def _pick_str(
+    toml_data: dict[str, Any], section: str, key: str, env_name: str, default: str
+) -> str:
+    found, val = _section_val(toml_data, section, key)
+    if found:
+        return str(val).strip()
+    return os.getenv(env_name, default).strip()
+
+
+def _pick_int(
+    toml_data: dict[str, Any], section: str, key: str, env_name: str, default: int
+) -> int:
+    found, val = _section_val(toml_data, section, key)
+    if found:
+        return int(val)
+    return _int_env(env_name, default)
+
+
+def _pick_optional_id(
+    toml_data: dict[str, Any], section: str, key: str, env_name: str
+) -> int | None:
+    found, val = _section_val(toml_data, section, key)
+    if found:
+        if val is None or val == "" or val == 0:
+            return None
+        return int(val)
+    return _optional_int_env(env_name)
+
+
+def _pick_bool(
+    toml_data: dict[str, Any], section: str, key: str, env_name: str, default: bool
+) -> bool:
+    found, val = _section_val(toml_data, section, key)
+    if found:
+        return bool(val)
+    return _bool_env(env_name, default)
+
+
+@dataclass(frozen=True)
+class BotConfig:
+    """Typed runtime configuration loaded from `.env` (secrets) and `settings.toml`."""
+
+    discord_token: str = ""
+    serveme_api_key: str = ""
+    serveme_base_url: str = "https://au.serveme.tf"
+    preferred_server_prefix: str = ""
+    hl_stopwatch_config: str = "ozfortress_hl_stopwatch"
+    hl_koth_config: str = "ozfortress_hl_koth"
+    hl_whitelist_keyword: str = ""
+    tournament_readymode: int = 0
+    reuse_server: bool = True
+
+    pug_channel_id: int | None = None
+    lobby_voice_channel_id: int | None = None
+    blu_voice_channel_id: int | None = None
+    red_voice_channel_id: int | None = None
+
+    tadpole_role_name: str = "Tadpole"
+    experienced_role_name: str = "Experienced"
+    class_ban_role_prefix: str = "⛔"
+
+    team_size: int = 9
+    ready_up_timeout: int = 180
+    mode_vote_timeout: int = 30
+    captain_volunteer_timeout: int = 60
+    draft_pick_timeout: int = 120
+    class_pick_timeout: int = 45
+    map_vote_timeout: int = 30
+
+    match_poll_interval: int = 30
+    match_start_grace_seconds: int = 300
+    match_end_min_players: int = 2
+    match_end_consecutive_checks: int = 2
+
+    dev_mode: bool = False
+    mock_serveme: bool = False
+
+    map_pool: tuple[str, ...] = field(default_factory=lambda: DEFAULT_MAP_POOL)
+    history_file: Path = field(default_factory=lambda: Path("data") / "history.json")
+
+    def config_keyword_for_map(self, map_name: str) -> str:
+        """Return the Ozfortress HL config keyword matching the given TF2 map."""
+        lower = map_name.lower()
+        if lower.startswith("koth_"):
+            return self.hl_koth_config
+        return self.hl_stopwatch_config
+
+    @classmethod
+    def load(
+        cls,
+        env_path: str | Path | None = None,
+        settings_path: str | Path | None = Path("settings.toml"),
+    ) -> BotConfig:
+        """Load secrets from `.env` and bot settings from `settings.toml`.
+
+        Values in `settings.toml` take precedence for non-secret settings, with
+        environment variables supported as a fallback.
+        """
+        if env_path is not None:
+            load_dotenv(env_path)
+        else:
+            load_dotenv()
+
+        toml_data: dict[str, Any] = {}
+        if settings_path is not None:
+            path = Path(settings_path)
+            if path.exists():
+                with path.open("rb") as fh:
+                    toml_data = tomllib.load(fh)
+
+        found_maps, raw_toml_maps = _section_val(toml_data, "pug", "maps")
+        if found_maps and isinstance(raw_toml_maps, list):
+            map_pool = tuple(str(m).strip() for m in raw_toml_maps if str(m).strip())
+        else:
+            raw_maps = os.getenv("MAP_POOL", "").strip()
+            map_pool = (
+                tuple(m.strip() for m in raw_maps.split(",") if m.strip())
+                if raw_maps
+                else DEFAULT_MAP_POOL
+            )
+
+        return cls(
+            discord_token=os.getenv("DISCORD_TOKEN", "").strip(),
+            serveme_api_key=os.getenv("SERVEME_API_KEY", "").strip(),
+            serveme_base_url=_pick_str(
+                toml_data, "serveme", "base_url", "SERVEME_BASE_URL", "https://au.serveme.tf"
+            ).rstrip("/"),
+            preferred_server_prefix=_pick_str(
+                toml_data, "serveme", "preferred_server_prefix", "PREFERRED_SERVER_PREFIX", ""
+            ),
+            hl_stopwatch_config=_pick_str(
+                toml_data,
+                "serveme",
+                "hl_stopwatch_config",
+                "HL_STOPWATCH_CONFIG",
+                "ozfortress_hl_stopwatch",
+            ),
+            hl_koth_config=_pick_str(
+                toml_data, "serveme", "hl_koth_config", "HL_KOTH_CONFIG", "ozfortress_hl_koth"
+            ),
+            hl_whitelist_keyword=_pick_str(
+                toml_data, "serveme", "hl_whitelist_keyword", "HL_WHITELIST_KEYWORD", ""
+            ),
+            tournament_readymode=_pick_int(
+                toml_data, "serveme", "tournament_readymode", "TOURNAMENT_READYMODE", 0
+            ),
+            reuse_server=_pick_bool(
+                toml_data, "serveme", "reuse_server", "REUSE_SERVER", True
+            ),
+            pug_channel_id=_pick_optional_id(
+                toml_data, "discord", "pug_channel_id", "PUG_CHANNEL_ID"
+            ),
+            lobby_voice_channel_id=_pick_optional_id(
+                toml_data, "discord", "lobby_voice_channel_id", "LOBBY_VOICE_CHANNEL_ID"
+            ),
+            blu_voice_channel_id=_pick_optional_id(
+                toml_data, "discord", "blu_voice_channel_id", "BLU_VOICE_CHANNEL_ID"
+            ),
+            red_voice_channel_id=_pick_optional_id(
+                toml_data, "discord", "red_voice_channel_id", "RED_VOICE_CHANNEL_ID"
+            ),
+            tadpole_role_name=_pick_str(
+                toml_data, "roles", "tadpole", "TADPOLE_ROLE_NAME", "Tadpole"
+            ),
+            experienced_role_name=_pick_str(
+                toml_data, "roles", "experienced", "EXPERIENCED_ROLE_NAME", "Experienced"
+            ),
+            class_ban_role_prefix=_pick_str(
+                toml_data, "roles", "class_ban_prefix", "CLASS_BAN_ROLE_PREFIX", "⛔"
+            ),
+            team_size=_pick_int(toml_data, "pug", "team_size", "TEAM_SIZE", 9),
+            ready_up_timeout=_pick_int(
+                toml_data, "timers", "ready_up", "READY_UP_TIMEOUT", 180
+            ),
+            mode_vote_timeout=_pick_int(
+                toml_data, "timers", "mode_vote", "MODE_VOTE_TIMEOUT", 30
+            ),
+            captain_volunteer_timeout=_pick_int(
+                toml_data, "timers", "captain_volunteer", "CAPTAIN_VOLUNTEER_TIMEOUT", 60
+            ),
+            draft_pick_timeout=_pick_int(
+                toml_data, "timers", "draft_pick", "DRAFT_PICK_TIMEOUT", 120
+            ),
+            class_pick_timeout=_pick_int(
+                toml_data, "timers", "class_pick", "CLASS_PICK_TIMEOUT", 45
+            ),
+            map_vote_timeout=_pick_int(
+                toml_data, "timers", "map_vote", "MAP_VOTE_TIMEOUT", 30
+            ),
+            match_poll_interval=_pick_int(
+                toml_data, "match_monitor", "poll_interval", "MATCH_POLL_INTERVAL", 30
+            ),
+            match_start_grace_seconds=_pick_int(
+                toml_data,
+                "match_monitor",
+                "start_grace_seconds",
+                "MATCH_START_GRACE_SECONDS",
+                300,
+            ),
+            match_end_min_players=_pick_int(
+                toml_data, "match_monitor", "end_min_players", "MATCH_END_MIN_PLAYERS", 2
+            ),
+            match_end_consecutive_checks=_pick_int(
+                toml_data,
+                "match_monitor",
+                "end_consecutive_checks",
+                "MATCH_END_CONSECUTIVE_CHECKS",
+                2,
+            ),
+            dev_mode=_pick_bool(toml_data, "dev", "dev_mode", "DEV_MODE", False),
+            mock_serveme=_pick_bool(
+                toml_data, "dev", "mock_serveme", "MOCK_SERVEME", False
+            ),
+            map_pool=map_pool,
+        )
+
+    @classmethod
+    def from_env(cls, env_path: str | Path | None = None) -> BotConfig:
+        """Backward-compatible alias for `BotConfig.load()`."""
+        return cls.load(env_path=env_path)
