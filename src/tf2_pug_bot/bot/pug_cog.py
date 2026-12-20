@@ -214,17 +214,22 @@ class PugCog(commands.Cog):
         self._cancel_timer(state)
         self._cancel_monitor(state)
 
-    def _is_captain_or_mod(
-        self, member: discord.Member, session: PugSession | None = None
-    ) -> bool:
-        if member.guild_permissions.manage_channels or member.guild_permissions.administrator:
+    def _is_pug_host_or_admin(self, member: discord.Member) -> bool:
+        if member.guild_permissions.administrator:
             return True
-        if session is not None and member.id in (
-            session.blu.captain_id,
-            session.red.captain_id,
-        ):
-            return True
-        return False
+        target = self.config.pug_host_role_name.strip().lower()
+        if not target:
+            return False
+        return any(role.name.strip().lower() == target for role in member.roles)
+
+    @staticmethod
+    def _format_connect_block(server: ServerInfo) -> str:
+        text = f"**Direct:**\n```\n{server.connect_string}\n```"
+        if server.sdr_connect_string:
+            text += f"**SDR:**\n```\n{server.sdr_connect_string}\n```"
+        else:
+            text += "*(SDR string will appear under **Connect** once server finishes booting.)*"
+        return text
 
     async def open_new_queue(
         self,
@@ -630,6 +635,8 @@ class PugCog(commands.Cog):
                         password="sim_password",
                         rcon="sim_rcon",
                         stv_connect="connect 127.0.0.1:27020; password sim_stv",
+                        sdr_ip_and_port="162.254.199.10:42808",
+                        sdr_stv_connect="connect 162.254.199.10:42809; password sim_stv",
                     )
                     self.active_servers[channel.id] = server
 
@@ -728,10 +735,8 @@ class PugCog(commands.Cog):
             cls_label = cls.value if cls else "Player"
             msg = (
                 f"**Highlander PUG** — `{session.selected_map}` • **{team_name}** ({cls_label})\n"
-                f"```\n{server.connect_string}\n```"
+                f"{self._format_connect_block(server)}"
             )
-            if server.stv_connect:
-                msg += f"STV: `{server.stv_connect}`"
 
             member = guild.get_member(user_id)
             if member is None:
@@ -854,6 +859,13 @@ class PugCog(commands.Cog):
             await asyncio.sleep(15)
 
             while state.session.phase == PugPhase.LIVE:
+                # Populate finalized Valve SDR IP/port once the server finishes booting
+                if server.sdr_ip_and_port is None:
+                    if await self.serveme.refresh_sdr_info(server):
+                        async with state.lock:
+                            if state.session.phase == PugPhase.LIVE:
+                                await self._refresh_message(channel, state)
+
                 # Apply unique logstf_title (and re-exec config after changelevel on reuse)
                 if not tag_applied:
                     try:
@@ -1237,9 +1249,7 @@ class PugCog(commands.Cog):
             )
             return
 
-        text = f"**{session.server.server_name}**\n```\n{session.server.connect_string}\n```"
-        if session.server.stv_connect:
-            text += f"**STV:** `{session.server.stv_connect}`"
+        text = f"**{session.server.server_name}**\n{self._format_connect_block(session.server)}"
         await interaction.response.send_message(text, ephemeral=True)
 
     async def handle_end_pug_button(
@@ -1249,9 +1259,10 @@ class PugCog(commands.Cog):
         if resolved is None or not isinstance(interaction.user, discord.Member):
             return
         channel, state = resolved
-        if not self._is_captain_or_mod(interaction.user, state.session):
+        if not self._is_pug_host_or_admin(interaction.user):
             await interaction.response.send_message(
-                "Only captains or moderators can end the PUG manually.", ephemeral=True
+                f"Only **{self.config.pug_host_role_name}** or Administrators can end the PUG.",
+                ephemeral=True,
             )
             return
         await interaction.response.defer()
@@ -1263,31 +1274,49 @@ class PugCog(commands.Cog):
     async def handle_end_server_button(
         self, interaction: discord.Interaction, channel_id: int
     ) -> None:
-        if not isinstance(interaction.user, discord.Member):
+        if not isinstance(interaction.user, discord.Member) or not isinstance(
+            interaction.channel, discord.TextChannel
+        ):
             return
-        state = self.channels.get(channel_id)
-        session = state.session if state else None
-        if not self._is_captain_or_mod(interaction.user, session):
+        if not self._is_pug_host_or_admin(interaction.user):
             await interaction.response.send_message(
-                "Only captains or moderators can end the server booking.",
+                f"Only **{self.config.pug_host_role_name}** or Administrators can end the server booking.",
                 ephemeral=True,
             )
             return
+        state = self.channels.get(channel_id)
         server = self.active_servers.pop(channel_id, None)
+        if server is None and state and state.session.server is not None:
+            server = state.session.server
+
         if server is None:
             await interaction.response.send_message(
                 "No active `au.serveme.tf` server booking to end.", ephemeral=True
             )
             return
-        try:
-            await self.serveme.end_reservation(server.reservation_id)
-        except ServemeAPIError as exc:
-            await interaction.response.send_message(
-                f"Failed to end reservation: {exc}", ephemeral=True
+
+        await interaction.response.defer(ephemeral=True)
+        if not self.config.mock_serveme:
+            try:
+                await self.serveme.end_reservation(server.reservation_id)
+            except ServemeAPIError as exc:
+                await interaction.followup.send(
+                    f"Failed to end reservation: {exc}", ephemeral=True
+                )
+                return
+
+        if state is not None and state.session.phase == PugPhase.LIVE:
+            await self.finish_live_pug(
+                interaction.channel,
+                reason=f"Server released & PUG ended by {interaction.user.display_name}.",
             )
-            return
-        await interaction.response.send_message(
-            f"🛑 Released `au.serveme.tf` server **{server.server_name}** (#{server.reservation_id})."
+        elif state is not None and state.session.phase == PugPhase.QUEUE:
+            async with state.lock:
+                await self._refresh_message(interaction.channel, state, status_note=None)
+
+        await interaction.followup.send(
+            f"🛑 Released **{server.server_name}** (#{server.reservation_id}).",
+            ephemeral=True,
         )
 
     # ------------------------------------------------------------------
@@ -1298,11 +1327,18 @@ class PugCog(commands.Cog):
         name="setup",
         description="Bind this channel as a self-starting PUG channel and open a queue",
     )
-    @app_commands.checks.has_permissions(manage_channels=True)
     async def cmd_setup(self, interaction: discord.Interaction) -> None:
-        if not isinstance(interaction.channel, discord.TextChannel):
+        if not isinstance(interaction.channel, discord.TextChannel) or not isinstance(
+            interaction.user, discord.Member
+        ):
             await interaction.response.send_message(
-                "Run this in a text channel.", ephemeral=True
+                "Run this in a server text channel.", ephemeral=True
+            )
+            return
+        if not self._is_pug_host_or_admin(interaction.user):
+            await interaction.response.send_message(
+                f"Only **{self.config.pug_host_role_name}** or Administrators can run `/pug setup`.",
+                ephemeral=True,
             )
             return
         self.auto_reopen_channels.add(interaction.channel.id)
@@ -1315,16 +1351,24 @@ class PugCog(commands.Cog):
 
     @pug_group.command(name="start", description="Open a new Highlander PUG queue")
     @app_commands.describe(
-        allow_tadpole_demo_sniper="Mod override: allow Tadpoles to pick Demoman/Sniper this PUG"
+        allow_tadpole_demo_sniper="Host override: allow Tadpoles to pick Demoman/Sniper this PUG"
     )
     async def cmd_start(
         self,
         interaction: discord.Interaction,
         allow_tadpole_demo_sniper: bool = False,
     ) -> None:
-        if not isinstance(interaction.channel, discord.TextChannel):
+        if not isinstance(interaction.channel, discord.TextChannel) or not isinstance(
+            interaction.user, discord.Member
+        ):
             await interaction.response.send_message(
-                "Run this in a text channel.", ephemeral=True
+                "Run this in a server text channel.", ephemeral=True
+            )
+            return
+        if not self._is_pug_host_or_admin(interaction.user):
+            await interaction.response.send_message(
+                f"Only **{self.config.pug_host_role_name}** or Administrators can run `/pug start`.",
+                ephemeral=True,
             )
             return
         existing = self.channels.get(interaction.channel.id)
@@ -1349,15 +1393,16 @@ class PugCog(commands.Cog):
             interaction.user, discord.Member
         ):
             return
+        if not self._is_pug_host_or_admin(interaction.user):
+            await interaction.response.send_message(
+                f"Only **{self.config.pug_host_role_name}** or Administrators can cancel the PUG.",
+                ephemeral=True,
+            )
+            return
         state = self.channels.get(interaction.channel.id)
         if state is None:
             await interaction.response.send_message(
                 "No active PUG in this channel.", ephemeral=True
-            )
-            return
-        if not self._is_captain_or_mod(interaction.user, state.session):
-            await interaction.response.send_message(
-                "Only captains or moderators can cancel the PUG.", ephemeral=True
             )
             return
         async with state.lock:
@@ -1386,15 +1431,16 @@ class PugCog(commands.Cog):
             interaction.user, discord.Member
         ):
             return
+        if not self._is_pug_host_or_admin(interaction.user):
+            await interaction.response.send_message(
+                f"Only **{self.config.pug_host_role_name}** or Administrators can end the PUG.",
+                ephemeral=True,
+            )
+            return
         state = self.channels.get(interaction.channel.id)
         if state is None or state.session.phase != PugPhase.LIVE:
             await interaction.response.send_message(
                 "No live PUG to end in this channel.", ephemeral=True
-            )
-            return
-        if not self._is_captain_or_mod(interaction.user, state.session):
-            await interaction.response.send_message(
-                "Only captains or moderators can end the PUG.", ephemeral=True
             )
             return
         await interaction.response.defer(ephemeral=True)
@@ -1406,7 +1452,7 @@ class PugCog(commands.Cog):
 
     @pug_group.command(
         name="end_server",
-        description="Explicitly release the active au.serveme.tf server reservation",
+        description="End the active au.serveme.tf reservation (and any live PUG)",
     )
     async def cmd_end_server(self, interaction: discord.Interaction) -> None:
         if interaction.channel is None or not isinstance(
@@ -1426,15 +1472,16 @@ class PugCog(commands.Cog):
             interaction.user, discord.Member
         ):
             return
+        if not self._is_pug_host_or_admin(interaction.user):
+            await interaction.response.send_message(
+                f"Only **{self.config.pug_host_role_name}** or Administrators can sub players.",
+                ephemeral=True,
+            )
+            return
         state = self.channels.get(interaction.channel.id)
         if state is None:
             await interaction.response.send_message(
                 "No active PUG in this channel.", ephemeral=True
-            )
-            return
-        if not self._is_captain_or_mod(interaction.user, state.session):
-            await interaction.response.send_message(
-                "Only captains or moderators can sub players.", ephemeral=True
             )
             return
 
@@ -1454,8 +1501,8 @@ class PugCog(commands.Cog):
             if state.session.phase == PugPhase.LIVE and state.session.server:
                 try:
                     await in_player.send(
-                        f"🎮 **You've been subbed into the Highlander PUG ({slot})!**\n"
-                        f"```\n{state.session.server.connect_string}\n```"
+                        f"**Subbed into Highlander PUG** ({slot})\n"
+                        f"{self._format_connect_block(state.session.server)}"
                     )
                 except (discord.Forbidden, discord.HTTPException):
                     pass
@@ -1466,7 +1513,7 @@ class PugCog(commands.Cog):
 
     @pug_group.command(
         name="force_class",
-        description="Host/mod override: assign or swap a player's TF2 class",
+        description="Host/admin override: assign or swap a player's TF2 class",
     )
     @app_commands.choices(
         tf2_class=[
@@ -1483,15 +1530,16 @@ class PugCog(commands.Cog):
             interaction.user, discord.Member
         ):
             return
+        if not self._is_pug_host_or_admin(interaction.user):
+            await interaction.response.send_message(
+                f"Only **{self.config.pug_host_role_name}** or Administrators can force class swaps.",
+                ephemeral=True,
+            )
+            return
         state = self.channels.get(interaction.channel.id)
         if state is None:
             await interaction.response.send_message(
                 "No active PUG in this channel.", ephemeral=True
-            )
-            return
-        if not self._is_captain_or_mod(interaction.user, state.session):
-            await interaction.response.send_message(
-                "Only captains or moderators can force class swaps.", ephemeral=True
             )
             return
 
@@ -1534,13 +1582,21 @@ class PugCog(commands.Cog):
         description="[DEV_MODE] Fill remaining queue slots with simulated players to test solo",
     )
     async def cmd_sim_fill(self, interaction: discord.Interaction) -> None:
-        if not self.config.dev_mode:
+        if not isinstance(interaction.channel, discord.TextChannel) or not isinstance(
+            interaction.user, discord.Member
+        ):
+            return
+        if not self._is_pug_host_or_admin(interaction.user):
             await interaction.response.send_message(
-                "Simulation mode is disabled. Set `DEV_MODE=true` in `.env` to use `/pug sim_fill`.",
+                f"Only **{self.config.pug_host_role_name}** or Administrators can run `/pug sim_fill`.",
                 ephemeral=True,
             )
             return
-        if not isinstance(interaction.channel, discord.TextChannel):
+        if not self.config.dev_mode:
+            await interaction.response.send_message(
+                "Simulation mode is disabled. Set `dev_mode = true` in `settings.toml`.",
+                ephemeral=True,
+            )
             return
         state = self.channels.get(interaction.channel.id)
         if state is None or state.session.phase != PugPhase.QUEUE:

@@ -11,6 +11,7 @@ red_voice_channel_id = 0
 [roles]
 tadpole = "Tadpole"
 experienced = "Experienced"
+pug_host = "Pug Hosts"
 class_ban_prefix = "⛔"
 
 [pug]

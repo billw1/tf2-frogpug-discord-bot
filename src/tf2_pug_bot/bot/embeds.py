@@ -284,12 +284,17 @@ def build_pug_embed(
     elif session.phase == PugPhase.LIVE:
         srv = session.server
         reused_tag = " *(reused)*" if reused_server else ""
+        desc_lines = [
+            f"**Server:** {srv.server_name if srv else 'N/A'}{reused_tag}",
+            "Connect info DM'd (or click **Connect** below).",
+        ]
+        if srv and srv.stv_connect:
+            desc_lines.append(f"**STV:** `{srv.stv_connect}`")
+        if srv and srv.sdr_stv_connect:
+            desc_lines.append(f"**STV (SDR):** `{srv.sdr_stv_connect}`")
         embed = discord.Embed(
             title=f"Live — {session.selected_map} ({_mode_badge(session.mode)})",
-            description=(
-                f"**Server:** {srv.server_name if srv else 'N/A'}{reused_tag}\n"
-                "Connect info DM'd (or click **Connect** below)."
-            ),
+            description="\n".join(desc_lines),
             color=discord.Color.brand_green(),
         )
         embed.add_field(

@@ -70,6 +70,27 @@ def _pick_config_id(
     return None
 
 
+def _extract_sdr_info(
+    res: dict[str, Any],
+) -> tuple[str | None, str | None]:
+    """Extract finalized Valve SDR connect and SDR STV connect strings, ignoring 169.254.* placeholders."""
+    sdr_ip = str(res.get("sdr_ip") or "").strip()
+    sdr_port = res.get("sdr_port")
+    sdr_tv_port = res.get("sdr_tv_port")
+    tv_password = res.get("tv_password")
+
+    if not sdr_ip or sdr_ip.startswith("169.254."):
+        return None, None
+
+    sdr_ip_and_port = f"{sdr_ip}:{sdr_port}" if sdr_port else None
+    sdr_stv: str | None = None
+    if sdr_tv_port:
+        sdr_stv = f"connect {sdr_ip}:{sdr_tv_port}"
+        if tv_password:
+            sdr_stv += f"; password {tv_password}"
+    return sdr_ip_and_port, sdr_stv
+
+
 def _pick_whitelist_id(
     whitelists: list[dict[str, Any]], whitelist_keyword: str
 ) -> int | None:
@@ -241,6 +262,8 @@ class ServemeClient:
             if tv_password:
                 stv_connect += f"; password {tv_password}"
 
+        sdr_ip_and_port, sdr_stv_connect = _extract_sdr_info(res)
+
         return ServerInfo(
             reservation_id=int(res["id"]),
             server_name=str(srv.get("name", "AU TF2 Server")),
@@ -249,7 +272,29 @@ class ServemeClient:
             rcon=str(res.get("rcon", "")),
             ends_at=_parse_iso_datetime(res.get("ends_at")),
             stv_connect=stv_connect,
+            sdr_ip_and_port=sdr_ip_and_port,
+            sdr_stv_connect=sdr_stv_connect,
         )
+
+    async def refresh_sdr_info(self, server: ServerInfo) -> bool:
+        """Poll GET /api/reservations/{id} to populate finalized SDR info once booted."""
+        try:
+            data = await self._request_json(
+                "GET", f"{self._base_url}/api/reservations/{server.reservation_id}"
+            )
+        except ServemeAPIError:
+            return False
+
+        res = data.get("reservation", data)
+        sdr_ip_and_port, sdr_stv = _extract_sdr_info(res)
+        updated = False
+        if sdr_ip_and_port and sdr_ip_and_port != server.sdr_ip_and_port:
+            server.sdr_ip_and_port = sdr_ip_and_port
+            updated = True
+        if sdr_stv and sdr_stv != server.sdr_stv_connect:
+            server.sdr_stv_connect = sdr_stv
+            updated = True
+        return updated
 
     async def is_reservation_active(
         self, reservation_id: int, *, min_minutes_remaining: int = 20

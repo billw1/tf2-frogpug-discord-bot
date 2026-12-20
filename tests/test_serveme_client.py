@@ -212,3 +212,60 @@ async def test_is_reservation_active_and_end_reservation() -> None:
     finally:
         await client.close()
         await runner.cleanup()
+
+
+async def test_refresh_sdr_info_ignores_placeholder_and_updates_when_ready() -> None:
+    calls = 0
+
+    async def handle_get(_: web.Request) -> web.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return web.json_response(
+                {
+                    "reservation": {
+                        "id": 777,
+                        "sdr_ip": "169.254.204.163",
+                        "sdr_port": 42808,
+                        "sdr_tv_port": 42809,
+                        "tv_password": "tv",
+                    }
+                }
+            )
+        return web.json_response(
+            {
+                "reservation": {
+                    "id": 777,
+                    "sdr_ip": "162.254.199.22",
+                    "sdr_port": 42808,
+                    "sdr_tv_port": 42809,
+                    "tv_password": "tv",
+                }
+            }
+        )
+
+    runner, base_url = await _start_mock_serveme(
+        [("GET", "/api/reservations/777", handle_get)]
+    )
+    client = ServemeClient(api_key="test-key", base_url=base_url)
+    from tf2_pug_bot.pug.models import ServerInfo
+
+    srv = ServerInfo(
+        reservation_id=777,
+        server_name="AU #1",
+        ip_and_port="ozfortress.serveme.tf:27015",
+        password="hlpw",
+        rcon="rconpw",
+    )
+    try:
+        # 1st poll: 169.254.* placeholder should be ignored
+        assert await client.refresh_sdr_info(srv) is False
+        assert srv.sdr_connect_string is None
+
+        # 2nd poll: real SDR IP populates both sdr_connect_string and sdr_stv_connect
+        assert await client.refresh_sdr_info(srv) is True
+        assert srv.sdr_connect_string == "connect 162.254.199.22:42808; password hlpw"
+        assert srv.sdr_stv_connect == "connect 162.254.199.22:42809; password tv"
+    finally:
+        await client.close()
+        await runner.cleanup()

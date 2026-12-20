@@ -112,3 +112,58 @@ def test_cli_timer_bar_and_draft_class_hints() -> None:
     # Unrestricted PUG: Pyro is NOT banned, so both open strong classes (Pyro, Scout) show as ⭐
     session.mode = PugMode.UNRESTRICTED
     assert format_draft_class_hints(candidate, session) == "⭐ Pyro, Scout"
+
+
+def test_pug_host_permissions_and_public_stv_vs_private_sdr(tmp_path: Path) -> None:
+    from tf2_pug_bot.bot.embeds import build_pug_embed
+    from tf2_pug_bot.pug.models import ServerInfo
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=BotConfig(pug_host_role_name="Pug Hosts"),
+        serveme=ServemeClient(api_key=""),
+        rcon=SourceRconClient(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+
+    def _member(is_admin: bool, role_names: list[str]):
+        m = MagicMock()
+        m.guild_permissions.administrator = is_admin
+        roles = []
+        for name in role_names:
+            r = MagicMock()
+            r.name = name
+            roles.append(r)
+        m.roles = roles
+        return m
+
+    assert cog._is_pug_host_or_admin(_member(True, [])) is True
+    assert cog._is_pug_host_or_admin(_member(False, ["Pug Hosts"])) is True
+    assert cog._is_pug_host_or_admin(_member(False, ["pug hosts"])) is True
+    assert cog._is_pug_host_or_admin(_member(False, ["Experienced"])) is False
+
+    srv = ServerInfo(
+        reservation_id=10,
+        server_name="ozfortress #01",
+        ip_and_port="ozfortress.serveme.tf:27015",
+        password="abc",
+        rcon="xyz",
+        stv_connect="connect ozfortress.serveme.tf:27020; password tv",
+        sdr_ip_and_port="162.254.199.22:42808",
+        sdr_stv_connect="connect 162.254.199.22:42809; password tv",
+    )
+    # Player connect block has Direct + SDR, NO STV
+    block = cog._format_connect_block(srv)
+    assert "connect ozfortress.serveme.tf:27015; password abc" in block
+    assert "connect 162.254.199.22:42808; password abc" in block
+    assert "STV" not in block
+
+    # Public Live embed has STV (and SDR STV), NO player password
+    session = PugSession(team_size=2)
+    session.selected_map = "pl_upward_f12"
+    session.mark_live(srv)
+    embed = build_pug_embed(session)
+    assert embed.description is not None
+    assert "connect ozfortress.serveme.tf:27020; password tv" in embed.description
+    assert "connect 162.254.199.22:42809; password tv" in embed.description
+    assert "password abc" not in embed.description

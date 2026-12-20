@@ -127,6 +127,8 @@ class ServerInfo:
     rcon: str
     ends_at: datetime | None = None
     stv_connect: str | None = None
+    sdr_ip_and_port: str | None = None
+    sdr_stv_connect: str | None = None
 
     @property
     def host(self) -> str:
@@ -143,3 +145,11 @@ class ServerInfo:
         if self.password:
             return f"connect {self.ip_and_port}; password {self.password}"
         return f"connect {self.ip_and_port}"
+
+    @property
+    def sdr_connect_string(self) -> str | None:
+        if not self.sdr_ip_and_port:
+            return None
+        if self.password:
+            return f"connect {self.sdr_ip_and_port}; password {self.password}"
+        return f"connect {self.sdr_ip_and_port}"

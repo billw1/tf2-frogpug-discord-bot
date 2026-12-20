@@ -107,6 +107,7 @@ class BotConfig:
 
     tadpole_role_name: str = "Tadpole"
     experienced_role_name: str = "Experienced"
+    pug_host_role_name: str = "Pug Hosts"
     class_ban_role_prefix: str = "⛔"
 
     team_size: int = 9
@@ -214,6 +215,9 @@ class BotConfig:
             ),
             experienced_role_name=_pick_str(
                 toml_data, "roles", "experienced", "EXPERIENCED_ROLE_NAME", "Experienced"
+            ),
+            pug_host_role_name=_pick_str(
+                toml_data, "roles", "pug_host", "PUG_HOST_ROLE_NAME", "Pug Hosts"
             ),
             class_ban_role_prefix=_pick_str(
                 toml_data, "roles", "class_ban_prefix", "CLASS_BAN_ROLE_PREFIX", "⛔"
