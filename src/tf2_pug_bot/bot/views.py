@@ -116,6 +116,7 @@ class _CaptainClassSelect(discord.ui.Select):
             min_values=1,
             max_values=1,
             options=options,
+            custom_id=f"pug_cap_cls:{channel_id}:{team_name}",
         )
         self.cog = cog
         self.channel_id = channel_id
@@ -258,7 +259,11 @@ class DraftClassView(discord.ui.View):
 class _MapVoteButton(discord.ui.Button):
     def __init__(self, cog: PugCog, channel_id: int, map_name: str, votes: int) -> None:
         label = f"{map_name} ({votes})" if votes else map_name
-        super().__init__(label=label[:80], style=discord.ButtonStyle.secondary)
+        super().__init__(
+            label=label[:80],
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"pug_map:{channel_id}:{map_name}"[:100],
+        )
         self.cog = cog
         self.channel_id = channel_id
         self.map_name = map_name

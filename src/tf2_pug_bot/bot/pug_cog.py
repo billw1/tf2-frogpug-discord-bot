@@ -314,6 +314,7 @@ class PugCog(commands.Cog):
         state: ChannelPugState,
         *,
         status_note: str | None = None,
+        keep_view: bool = False,
     ) -> None:
         class_emojis = resolve_class_emojis(channel.guild, self.config)
         embed = build_pug_embed(
@@ -326,6 +327,15 @@ class PugCog(commands.Cog):
             dm_connect=self.config.dm_connect,
             class_emojis=class_emojis,
         )
+        # Timer-only updates edit just the embed so open dropdowns/buttons are never disturbed
+        if keep_view and state.message is not None:
+            try:
+                await state.message.edit(embed=embed)
+                return
+            except discord.HTTPException as exc:
+                logger.warning("Failed to edit PUG timer embed: %s", exc)
+                return
+
         # Reuse static views within the same phase when editing in place
         static_phases = {
             PugPhase.QUEUE,
@@ -380,7 +390,7 @@ class PugCog(commands.Cog):
                     async with state.lock:
                         if state.session.phase != target_phase:
                             return
-                        await self._refresh_message(channel, state)
+                        await self._refresh_message(channel, state, keep_view=True)
                 await callback(channel, state)
             except asyncio.CancelledError:
                 return
