@@ -87,7 +87,7 @@ def test_is_stale_pug_message_preserves_finished_archives() -> None:
     assert is_stale_pug_message(_fake_msg(bot_id, "Draft — 🔒 Restricted", True), bot_id) is True
     assert is_stale_pug_message(_fake_msg(bot_id, "Live — koth_product_final (🔓 Unrestricted)", True), bot_id) is True
     assert is_stale_pug_message(_fake_msg(bot_id, "PUG Cancelled", False), bot_id) is True
-    assert is_stale_pug_message(_fake_msg(bot_id, None, content="👉 <@1> — **your turn**"), bot_id) is True
+    assert is_stale_pug_message(_fake_msg(bot_id, None, content="<@1> — **your turn**"), bot_id) is True
 
 
 def test_cli_timer_bar_and_draft_class_hints() -> None:

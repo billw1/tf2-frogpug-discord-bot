@@ -58,7 +58,7 @@ _ACTIVE_EMBED_PREFIXES: tuple[str, ...] = (
 )
 
 
-_PING_PREFIXES: tuple[str, ...] = ("🔔", "👑", "👉", "🎯", "⏱️")
+_PING_PREFIXES: tuple[str, ...] = ("🔔", "👑", "⏱️")
 
 
 def is_stale_pug_message(msg: discord.Message, bot_user_id: int) -> bool:
@@ -66,7 +66,8 @@ def is_stale_pug_message(msg: discord.Message, bot_user_id: int) -> bool:
     if msg.author.id != bot_user_id:
         return False
     if not msg.embeds:
-        return bool(msg.content and msg.content.startswith(_PING_PREFIXES))
+        content = msg.content or ""
+        return content.startswith(_PING_PREFIXES) or "**your turn**" in content
     title = msg.embeds[0].title or ""
     if title.startswith(("🏁 Finished", "🏁 PUG Finished")):
         return False
@@ -470,7 +471,7 @@ class PugCog(commands.Cog):
             )
             cap_id = session.active_team.captain_id
             if cap_id is not None and cap_id > 0:
-                ping = f"👉 <@{cap_id}> — **your turn** to pick a player for **{session.active_team.name}**!"
+                ping = f"<@{cap_id}> — **your turn** to pick a player for **{session.active_team.name}**!"
             await self._refresh_message(channel, state, status_note=status_note)
 
         elif session.phase == PugPhase.DRAFT_CLASS_PICK:
@@ -481,7 +482,7 @@ class PugCog(commands.Cog):
                 self._on_class_pick_timeout,
             )
             if session.pending_player_id is not None and session.pending_player_id > 0:
-                ping = f"🎯 <@{session.pending_player_id}> — **your turn** to pick your class for **{session.active_team.name}**!"
+                ping = f"<@{session.pending_player_id}> — **your turn** to pick your class for **{session.active_team.name}**!"
             await self._refresh_message(channel, state, status_note=status_note)
 
         elif session.phase == PugPhase.MAP_VOTE:

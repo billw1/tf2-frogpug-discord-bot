@@ -265,7 +265,7 @@ def build_pug_embed(
             priority = f"\nPriority: **{tier_label}**" if tier_label else ""
             suffix = f"\n{timer}" if timer else ""
             prompt = (
-                f"### 👉 {team.name} Captain ({_mention_or_name(team.captain_id, session)}) — Pick a Player"
+                f"### {team.name} Captain ({_mention_or_name(team.captain_id, session)}) — Pick a Player"
                 f"{priority}{suffix}"
             )
             color = discord.Color.blue() if team.name == "BLU" else discord.Color.red()
@@ -283,7 +283,7 @@ def build_pug_embed(
                 )
             else:
                 prompt = (
-                    f"### 🎯 {_mention_or_name(session.pending_player_id, session)}{auto_badge} — Pick Your Class ({team.name})"
+                    f"### {_mention_or_name(session.pending_player_id, session)}{auto_badge} — Pick Your Class ({team.name})"
                     f"{suffix}"
                 )
             color = discord.Color.purple()
