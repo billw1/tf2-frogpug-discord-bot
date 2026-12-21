@@ -64,11 +64,11 @@ def format_timer_bar(
     return f"`[{bar}]` <t:{deadline_ts}:R>"
 
 
-def format_draft_order_bar(session: PugSession) -> str:
-    """Compact visual pick-order strip showing done, current, and upcoming picks."""
+def format_draft_order_bar(session: PugSession) -> tuple[str, str]:
+    """Return (pick_counter, order_strip) grouped into 4-pick snake cycles."""
     schedule = session.draft_pick_schedule()
     if not schedule:
-        return ""
+        return "", ""
     total = len(schedule)
     current = min(session.draft_picks_made, total - 1)
     reset_at = (
@@ -82,20 +82,28 @@ def format_draft_order_bar(session: PugSession) -> str:
         else None
     )
 
-    tokens: list[str] = []
-    for idx, team_name in enumerate(schedule):
-        if reset_at is not None and idx == reset_at:
-            tokens.append("│")
-        dot = "🔵" if team_name == "BLU" else "🔴"
+    def _token(idx: int) -> str:
+        dot = "🔵" if schedule[idx] == "BLU" else "🔴"
         if idx < current:
-            tokens.append("✓")
-        elif idx == current:
-            tokens.append(f" **[{dot}]** ")
-        else:
-            tokens.append(dot)
+            return "✓"
+        if idx == current:
+            return f"**[{dot}]**"
+        return dot
 
-    strip = "".join(tokens).strip()
-    return f"Pick {current + 1}/{total} · {strip}"
+    def _chunk_range(start: int, end: int) -> list[str]:
+        return [
+            "".join(_token(i) for i in range(pos, min(pos + 4, end)))
+            for pos in range(start, end, 4)
+        ]
+
+    if reset_at is not None:
+        left = " ".join(_chunk_range(0, reset_at))
+        right = " ".join(_chunk_range(reset_at, total))
+        strip = f"{left} │ {right}"
+    else:
+        strip = " ".join(_chunk_range(0, total))
+
+    return f"Pick {current + 1}/{total}", strip
 
 
 def _mention_or_name(user_id: int | None, session: PugSession) -> str:
@@ -301,19 +309,19 @@ def build_pug_embed(
 
     elif session.phase in (PugPhase.DRAFT_PLAYER_PICK, PugPhase.DRAFT_CLASS_PICK):
         team = session.active_team
-        order_bar = format_draft_order_bar(session)
-        order_line = f"\n{order_bar}" if order_bar else ""
+        pick_counter, order_strip = format_draft_order_bar(session)
+        meta_parts = [part for part in (timer, pick_counter) if part]
+        meta_line = f"\n{' · '.join(meta_parts)}" if meta_parts else ""
+        order_line = f"\n{order_strip}" if order_strip else ""
         if session.phase == PugPhase.DRAFT_PLAYER_PICK:
             tier_label, _ = session.eligible_draft_players()
             priority = f"\nPriority: **{tier_label}**" if tier_label else ""
-            suffix = f"\n{timer}" if timer else ""
             prompt = (
                 f"### {team.name} Captain ({_mention_or_name(team.captain_id, session)}) — Pick a Player"
-                f"{priority}{suffix}{order_line}"
+                f"{priority}{meta_line}{order_line}"
             )
             color = discord.Color.blue() if team.name == "BLU" else discord.Color.red()
         else:
-            suffix = f"\n{timer}" if timer else ""
             auto_badge = (
                 " 🎲"
                 if session.pending_player_id in session.auto_picked_ids
@@ -322,12 +330,12 @@ def build_pug_embed(
             if captain_override_unlocked:
                 prompt = (
                     f"### ⏱️ {team.name} Captain Override ({_mention_or_name(team.captain_id, session)})\n"
-                    f"Pick class for {_mention_or_name(session.pending_player_id, session)}{auto_badge}{suffix}{order_line}"
+                    f"Pick class for {_mention_or_name(session.pending_player_id, session)}{auto_badge}{meta_line}{order_line}"
                 )
             else:
                 prompt = (
                     f"### {_mention_or_name(session.pending_player_id, session)}{auto_badge} — Pick Your Class ({team.name})"
-                    f"{suffix}{order_line}"
+                    f"{meta_line}{order_line}"
                 )
             color = discord.Color.purple()
 
