@@ -431,8 +431,8 @@ class PugSession:
         self.phase = PugPhase.DRAFT_CLASS_PICK
         return self.phase
 
-    def _team_for_pick_index(self, pick_index: int) -> str:
-        """Return 'BLU' or 'RED' for the 0-based draft pick index.
+    def draft_pick_schedule(self) -> list[str]:
+        """Return the full sequence of 'BLU'/'RED' turns for the draft.
 
         In Restricted snake drafts with an odd number of Tadpoles, the team forced
         to take the extra Tadpole restarts the snake for the remaining players so
@@ -440,27 +440,43 @@ class PugSession:
         going to the opponent. If the scheduled team is already full, the pick
         goes to the other team.
         """
-        if self.draft_order == DraftOrder.SNAKE:
-            if (
-                self.mode == PugMode.RESTRICTED
-                and self.draft_tadpole_count % 2 == 1
-                and pick_index >= self.draft_tadpole_count
-            ):
-                extra_tadpole_team = (
-                    "BLU" if ((self.draft_tadpole_count - 1) % 4) in (0, 3) else "RED"
-                )
-                other_team = "RED" if extra_tadpole_team == "BLU" else "BLU"
-                offset = pick_index - self.draft_tadpole_count
-                scheduled = extra_tadpole_team if (offset % 4) in (0, 3) else other_team
+        total_picks = max(0, (self.team_size - 1) * 2)
+        schedule: list[str] = []
+        counts = {"BLU": 1, "RED": 1}
+        for pick_index in range(total_picks):
+            if self.draft_order == DraftOrder.SNAKE:
+                if (
+                    self.mode == PugMode.RESTRICTED
+                    and self.draft_tadpole_count % 2 == 1
+                    and pick_index >= self.draft_tadpole_count
+                ):
+                    extra_tadpole_team = (
+                        "BLU"
+                        if ((self.draft_tadpole_count - 1) % 4) in (0, 3)
+                        else "RED"
+                    )
+                    other_team = "RED" if extra_tadpole_team == "BLU" else "BLU"
+                    offset = pick_index - self.draft_tadpole_count
+                    scheduled = (
+                        extra_tadpole_team if (offset % 4) in (0, 3) else other_team
+                    )
+                else:
+                    scheduled = "BLU" if (pick_index % 4) in (0, 3) else "RED"
             else:
-                scheduled = "BLU" if (pick_index % 4) in (0, 3) else "RED"
-        else:
-            scheduled = "BLU" if (pick_index % 2) == 0 else "RED"
+                scheduled = "BLU" if (pick_index % 2) == 0 else "RED"
 
-        scheduled_team = self.blu if scheduled == "BLU" else self.red
-        if len(scheduled_team.roster) >= self.team_size:
-            return "RED" if scheduled == "BLU" else "BLU"
-        return scheduled
+            if counts[scheduled] >= self.team_size:
+                scheduled = "RED" if scheduled == "BLU" else "BLU"
+            counts[scheduled] += 1
+            schedule.append(scheduled)
+        return schedule
+
+    def _team_for_pick_index(self, pick_index: int) -> str:
+        """Return 'BLU' or 'RED' for the 0-based draft pick index."""
+        schedule = self.draft_pick_schedule()
+        if 0 <= pick_index < len(schedule):
+            return schedule[pick_index]
+        return "RED" if len(self.blu.roster) >= self.team_size else "BLU"
 
     def _advance_after_class_picked(self) -> PugPhase:
         """Advance turn after a drafted player receives their class, auto-placing the last pick."""

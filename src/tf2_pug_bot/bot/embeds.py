@@ -9,7 +9,14 @@ import discord
 
 from tf2_pug_bot.config import BotConfig
 from tf2_pug_bot.pug.engine import PugSession
-from tf2_pug_bot.pug.models import Player, PugMode, PugPhase, Team, TF2Class
+from tf2_pug_bot.pug.models import (
+    DraftOrder,
+    Player,
+    PugMode,
+    PugPhase,
+    Team,
+    TF2Class,
+)
 
 QUEUE_LEGEND = "🐸 = Tadpole • 🎖️ = Experienced • 🛡️ = Med Priority"
 
@@ -55,6 +62,40 @@ def format_timer_bar(
     filled = round(ratio * width)
     bar = f"{'█' * filled}{'░' * (width - filled)}"
     return f"`[{bar}]` <t:{deadline_ts}:R>"
+
+
+def format_draft_order_bar(session: PugSession) -> str:
+    """Compact visual pick-order strip showing done, current, and upcoming picks."""
+    schedule = session.draft_pick_schedule()
+    if not schedule:
+        return ""
+    total = len(schedule)
+    current = min(session.draft_picks_made, total - 1)
+    reset_at = (
+        session.draft_tadpole_count
+        if (
+            session.draft_order == DraftOrder.SNAKE
+            and session.mode == PugMode.RESTRICTED
+            and session.draft_tadpole_count % 2 == 1
+            and 0 < session.draft_tadpole_count < total
+        )
+        else None
+    )
+
+    tokens: list[str] = []
+    for idx, team_name in enumerate(schedule):
+        if reset_at is not None and idx == reset_at:
+            tokens.append("│")
+        dot = "🔵" if team_name == "BLU" else "🔴"
+        if idx < current:
+            tokens.append("✓")
+        elif idx == current:
+            tokens.append(f" **[{dot}]** ")
+        else:
+            tokens.append(dot)
+
+    strip = "".join(tokens).strip()
+    return f"Pick {current + 1}/{total} · {strip}"
 
 
 def _mention_or_name(user_id: int | None, session: PugSession) -> str:
@@ -260,13 +301,15 @@ def build_pug_embed(
 
     elif session.phase in (PugPhase.DRAFT_PLAYER_PICK, PugPhase.DRAFT_CLASS_PICK):
         team = session.active_team
+        order_bar = format_draft_order_bar(session)
+        order_line = f"\n{order_bar}" if order_bar else ""
         if session.phase == PugPhase.DRAFT_PLAYER_PICK:
             tier_label, _ = session.eligible_draft_players()
             priority = f"\nPriority: **{tier_label}**" if tier_label else ""
             suffix = f"\n{timer}" if timer else ""
             prompt = (
                 f"### {team.name} Captain ({_mention_or_name(team.captain_id, session)}) — Pick a Player"
-                f"{priority}{suffix}"
+                f"{priority}{suffix}{order_line}"
             )
             color = discord.Color.blue() if team.name == "BLU" else discord.Color.red()
         else:
@@ -279,12 +322,12 @@ def build_pug_embed(
             if captain_override_unlocked:
                 prompt = (
                     f"### ⏱️ {team.name} Captain Override ({_mention_or_name(team.captain_id, session)})\n"
-                    f"Pick class for {_mention_or_name(session.pending_player_id, session)}{auto_badge}{suffix}"
+                    f"Pick class for {_mention_or_name(session.pending_player_id, session)}{auto_badge}{suffix}{order_line}"
                 )
             else:
                 prompt = (
                     f"### {_mention_or_name(session.pending_player_id, session)}{auto_badge} — Pick Your Class ({team.name})"
-                    f"{suffix}"
+                    f"{suffix}{order_line}"
                 )
             color = discord.Color.purple()
 

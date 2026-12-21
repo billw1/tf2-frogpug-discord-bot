@@ -240,3 +240,36 @@ def test_class_emoji_mode_resolution_and_rendering() -> None:
     assert "**Demoman:**" not in (blu_field.value or "")
     tad_field = next(f for f in embed.fields if f.name == "🐸 Tadpole Classes")
     assert tad_field.value == "<:engi:105>"
+
+
+def test_draft_order_bar_visualization() -> None:
+    from tf2_pug_bot.bot.embeds import build_pug_embed, format_draft_order_bar
+    from tf2_pug_bot.pug.models import DraftOrder, Player, PugMode, PugPhase
+
+    # Standard 9v9 snake draft at pick 4/16
+    session = PugSession(team_size=9, draft_order=DraftOrder.SNAKE)
+    session.mode = PugMode.UNRESTRICTED
+    session.phase = PugPhase.DRAFT_PLAYER_PICK
+    session.draft_picks_made = 3
+    session.blu.captain_id = 1
+    session.players[1] = Player(1, "Cap")
+    bar = format_draft_order_bar(session)
+    assert bar == "Pick 4/16 · ✓✓✓ **[🔵]** 🔵🔴🔴🔵🔵🔴🔴🔵🔵🔴🔴🔵"
+
+    # Rendered inside draft embed description
+    embed = build_pug_embed(session)
+    assert bar in (embed.description or "")
+
+    # Restricted snake with 3 (odd) Tadpoles shows │ reset marker at index 3
+    session.mode = PugMode.RESTRICTED
+    session.draft_tadpole_count = 3
+    session.draft_picks_made = 0
+    assert (
+        format_draft_order_bar(session)
+        == "Pick 1/16 · **[🔵]** 🔴🔴│🔴🔵🔵🔴🔴🔵🔵🔴🔴🔵🔵🔴🔵"
+    )
+    session.draft_picks_made = 3
+    assert (
+        format_draft_order_bar(session)
+        == "Pick 4/16 · ✓✓✓│ **[🔴]** 🔵🔵🔴🔴🔵🔵🔴🔴🔵🔵🔴🔵"
+    )
