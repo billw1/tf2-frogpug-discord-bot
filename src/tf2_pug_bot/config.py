@@ -21,6 +21,18 @@ DEFAULT_MAP_POOL: tuple[str, ...] = (
     "pl_vigil_rc10",
 )
 
+DEFAULT_CLASS_EMOJI_NAMES: dict[str, str] = {
+    "Scout": "scout",
+    "Soldier": "soldier",
+    "Pyro": "pyro",
+    "Demoman": "demo",
+    "Heavy": "heavy",
+    "Engineer": "engi",
+    "Medic": "medic",
+    "Sniper": "sniper",
+    "Spy": "spy",
+}
+
 
 def _optional_int_env(name: str) -> int | None:
     raw = os.getenv(name, "").strip()
@@ -125,6 +137,10 @@ class BotConfig:
 
     dev_mode: bool = False
     mock_serveme: bool = False
+    class_emoji_mode: bool = False
+    class_emoji_names: dict[str, str] = field(
+        default_factory=lambda: dict(DEFAULT_CLASS_EMOJI_NAMES)
+    )
 
     map_pool: tuple[str, ...] = field(default_factory=lambda: DEFAULT_MAP_POOL)
     history_file: Path = field(default_factory=lambda: Path("data") / "history.json")
@@ -265,6 +281,18 @@ class BotConfig:
             mock_serveme=_pick_bool(
                 toml_data, "dev", "mock_serveme", "MOCK_SERVEME", False
             ),
+            class_emoji_mode=_pick_bool(
+                toml_data, "display", "class_emoji_mode", "CLASS_EMOJI_MODE", False
+            ),
+            class_emoji_names={
+                **DEFAULT_CLASS_EMOJI_NAMES,
+                **(
+                    toml_data.get("display", {}).get("class_emojis", {})
+                    if isinstance(toml_data.get("display"), dict)
+                    and isinstance(toml_data.get("display", {}).get("class_emojis"), dict)
+                    else {}
+                ),
+            },
             map_pool=map_pool,
         )
 

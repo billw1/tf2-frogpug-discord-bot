@@ -167,3 +167,69 @@ def test_pug_host_permissions_and_public_stv_vs_private_sdr(tmp_path: Path) -> N
     assert "connect ozfortress.serveme.tf:27020; password tv" in embed.description
     assert "connect 162.254.199.22:42809; password tv" in embed.description
     assert "password abc" not in embed.description
+
+
+def test_class_emoji_mode_resolution_and_rendering() -> None:
+    from tf2_pug_bot.bot.embeds import (
+        build_pug_embed,
+        format_draft_class_hints,
+        resolve_class_emojis,
+    )
+    from tf2_pug_bot.pug.models import Player, PugMode, PugPhase, TF2Class
+
+    guild = MagicMock()
+    emoji_names = [
+        "scout",
+        "soldier",
+        "pyro",
+        "demo",
+        "heavy",
+        "engi",
+        "medic",
+        "sniper",
+        "spy",
+    ]
+    fake_emojis = []
+    for idx, name in enumerate(emoji_names, start=100):
+        e = MagicMock()
+        e.name = name
+        e.__str__.return_value = f"<:{name}:{idx}>"
+        fake_emojis.append(e)
+    guild.emojis = fake_emojis
+
+    # Off by default
+    assert resolve_class_emojis(guild, BotConfig(class_emoji_mode=False)) == {}
+
+    # Enabled -> resolves all 9 classes
+    resolved = resolve_class_emojis(guild, BotConfig(class_emoji_mode=True))
+    assert len(resolved) == 9
+    assert resolved[TF2Class.DEMOMAN] == "<:demo:103>"
+    assert resolved[TF2Class.ENGINEER] == "<:engi:105>"
+
+    # Renders emojis in roster + draft hints + Tadpole classes
+    session = PugSession(team_size=3)
+    session.mode = PugMode.RESTRICTED
+    session.phase = PugPhase.DRAFT_PLAYER_PICK
+    cap = Player(1, "Cap", is_experienced=True)
+    tad = Player(2, "Tad", is_tadpole=True)
+    candidate = Player(
+        3,
+        "Main",
+        is_experienced=True,
+        banned_classes=frozenset({TF2Class.SCOUT, TF2Class.ENGINEER}),
+    )
+    session.players = {1: cap, 2: tad, 3: candidate}
+    session.blu.captain_id = 1
+    session.blu.roster[TF2Class.DEMOMAN] = cap
+    session.red.roster[TF2Class.ENGINEER] = tad
+    session.unpicked_ids = [3]
+
+    hints = format_draft_class_hints(candidate, session, class_emojis=resolved)
+    assert hints == "⭐ <:scout:100> · ⛔ <:engi:105>"
+
+    embed = build_pug_embed(session, class_emojis=resolved)
+    blu_field = next(f for f in embed.fields if f.name == "🔵 BLU")
+    assert "<:demo:103> <@1>" in (blu_field.value or "")
+    assert "**Demoman:**" not in (blu_field.value or "")
+    tad_field = next(f for f in embed.fields if f.name == "🐸 Tadpole Classes")
+    assert tad_field.value == "<:engi:105>"

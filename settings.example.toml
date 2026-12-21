@@ -62,3 +62,8 @@ end_consecutive_checks = 2
 dev_mode = false
 # mock_serveme = true simulates server booking without calling au.serveme.tf
 mock_serveme = false
+
+[display]
+# true = render custom server TF2 class emojis (:scout:, :soldier:, :pyro:, :demo:,
+# :heavy:, :engi:, :medic:, :sniper:, :spy:) instead of text class names
+class_emoji_mode = false

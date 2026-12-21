@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Mapping
 
 import discord
 
@@ -97,9 +97,18 @@ class _CaptainClassSelect(discord.ui.Select):
         channel_id: int,
         team_name: str,
         allowed_classes: list[TF2Class],
+        class_emojis: Mapping[TF2Class, str] | None = None,
     ) -> None:
         options = [
-            discord.SelectOption(label=cls.value, value=cls.value)
+            discord.SelectOption(
+                label=cls.value,
+                value=cls.value,
+                emoji=(
+                    discord.PartialEmoji.from_str(class_emojis[cls])
+                    if class_emojis and cls in class_emojis
+                    else None
+                ),
+            )
             for cls in allowed_classes
         ]
         super().__init__(
@@ -117,7 +126,13 @@ class _CaptainClassSelect(discord.ui.Select):
 
 
 class CaptainClassPickView(discord.ui.View):
-    def __init__(self, cog: PugCog, channel_id: int, session: PugSession) -> None:
+    def __init__(
+        self,
+        cog: PugCog,
+        channel_id: int,
+        session: PugSession,
+        class_emojis: Mapping[TF2Class, str] | None = None,
+    ) -> None:
         super().__init__(timeout=None)
         for team in (session.blu, session.red):
             if team.captain_id is not None and not team.has_player(team.captain_id):
@@ -126,7 +141,9 @@ class CaptainClassPickView(discord.ui.View):
                     captain, team, is_captain_pick=True
                 )
                 self.add_item(
-                    _CaptainClassSelect(cog, channel_id, team.name, allowed)
+                    _CaptainClassSelect(
+                        cog, channel_id, team.name, allowed, class_emojis=class_emojis
+                    )
                 )
 
 
@@ -184,9 +201,18 @@ class _DraftClassSelect(discord.ui.Select):
         player_name: str,
         team_name: str,
         allowed_classes: list[TF2Class],
+        class_emojis: Mapping[TF2Class, str] | None = None,
     ) -> None:
         options = [
-            discord.SelectOption(label=cls.value, value=cls.value)
+            discord.SelectOption(
+                label=cls.value,
+                value=cls.value,
+                emoji=(
+                    discord.PartialEmoji.from_str(class_emojis[cls])
+                    if class_emojis and cls in class_emojis
+                    else None
+                ),
+            )
             for cls in allowed_classes
         ]
         super().__init__(
@@ -204,7 +230,13 @@ class _DraftClassSelect(discord.ui.Select):
 
 
 class DraftClassView(discord.ui.View):
-    def __init__(self, cog: PugCog, channel_id: int, session: PugSession) -> None:
+    def __init__(
+        self,
+        cog: PugCog,
+        channel_id: int,
+        session: PugSession,
+        class_emojis: Mapping[TF2Class, str] | None = None,
+    ) -> None:
         super().__init__(timeout=None)
         if session.pending_player_id is not None:
             player = session.players[session.pending_player_id]
@@ -218,6 +250,7 @@ class DraftClassView(discord.ui.View):
                     player.display_name,
                     session.active_team.name,
                     allowed,
+                    class_emojis=class_emojis,
                 )
             )
 
@@ -274,7 +307,11 @@ class LiveMatchView(discord.ui.View):
 
 
 def build_view_for_phase(
-    cog: PugCog, channel_id: int, session: PugSession
+    cog: PugCog,
+    channel_id: int,
+    session: PugSession,
+    *,
+    class_emojis: Mapping[TF2Class, str] | None = None,
 ) -> discord.ui.View | None:
     """Return the interactive Discord View for the session's current phase."""
     if session.phase == PugPhase.QUEUE:
@@ -286,11 +323,15 @@ def build_view_for_phase(
     if session.phase == PugPhase.CAPTAIN_VOLUNTEER:
         return CaptainVolunteerView(cog, channel_id)
     if session.phase == PugPhase.CAPTAIN_CLASS_PICK:
-        return CaptainClassPickView(cog, channel_id, session)
+        return CaptainClassPickView(
+            cog, channel_id, session, class_emojis=class_emojis
+        )
     if session.phase == PugPhase.DRAFT_PLAYER_PICK:
         return DraftPlayerView(cog, channel_id, session)
     if session.phase == PugPhase.DRAFT_CLASS_PICK:
-        return DraftClassView(cog, channel_id, session)
+        return DraftClassView(
+            cog, channel_id, session, class_emojis=class_emojis
+        )
     if session.phase == PugPhase.MAP_VOTE:
         return MapVoteView(cog, channel_id, session)
     if session.phase == PugPhase.LIVE:

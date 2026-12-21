@@ -12,7 +12,11 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from tf2_pug_bot.bot.embeds import build_finished_embed, build_pug_embed
+from tf2_pug_bot.bot.embeds import (
+    build_finished_embed,
+    build_pug_embed,
+    resolve_class_emojis,
+)
 from tf2_pug_bot.bot.views import build_view_for_phase
 from tf2_pug_bot.bot.voice import move_teams_to_vc, return_players_to_lobby
 from tf2_pug_bot.config import BotConfig
@@ -253,8 +257,13 @@ class PugCog(commands.Cog):
         state = ChannelPugState(session=session)
         self.channels[channel.id] = state
 
-        embed = build_pug_embed(session, status_note=status_note)
-        view = build_view_for_phase(self, channel.id, session)
+        class_emojis = resolve_class_emojis(channel.guild, self.config)
+        embed = build_pug_embed(
+            session, status_note=status_note, class_emojis=class_emojis
+        )
+        view = build_view_for_phase(
+            self, channel.id, session, class_emojis=class_emojis
+        )
         state.view_phase = session.phase
         state.current_view = view
         state.message = await channel.send(embed=embed, view=view)
@@ -269,6 +278,7 @@ class PugCog(commands.Cog):
         content: str | None = None,
         bump: bool = False,
     ) -> None:
+        class_emojis = resolve_class_emojis(channel.guild, self.config)
         embed = build_pug_embed(
             state.session,
             deadline_ts=state.deadline_ts,
@@ -276,6 +286,7 @@ class PugCog(commands.Cog):
             captain_override_unlocked=state.captain_override_unlocked,
             status_note=status_note,
             reused_server=state.reused_server,
+            class_emojis=class_emojis,
         )
         # Reuse static views within the same phase when editing in place
         static_phases = {
@@ -293,7 +304,9 @@ class PugCog(commands.Cog):
         ):
             view = state.current_view
         else:
-            view = build_view_for_phase(self, channel.id, state.session)
+            view = build_view_for_phase(
+                self, channel.id, state.session, class_emojis=class_emojis
+            )
             state.view_phase = state.session.phase
             state.current_view = view
 
@@ -976,7 +989,10 @@ class PugCog(commands.Cog):
                 channel.guild, state.session, self.config
             )
             finished_embed = build_finished_embed(
-                state.session, reason=reason, returned_vc_count=returned
+                state.session,
+                reason=reason,
+                returned_vc_count=returned,
+                class_emojis=resolve_class_emojis(channel.guild, self.config),
             )
             if state.message is not None:
                 try:

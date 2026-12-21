@@ -3,13 +3,38 @@
 from __future__ import annotations
 
 import time
+from typing import Mapping
 
 import discord
 
+from tf2_pug_bot.config import BotConfig
 from tf2_pug_bot.pug.engine import PugSession
 from tf2_pug_bot.pug.models import Player, PugMode, PugPhase, Team, TF2Class
 
 QUEUE_LEGEND = "🐸 = Tadpole • 🎖️ = Experienced • 🛡️ = Med Priority"
+
+
+def resolve_class_emojis(
+    guild: discord.Guild | None, config: BotConfig
+) -> dict[TF2Class, str]:
+    """Resolve custom server emoji strings (<:name:id>) for each TF2Class when enabled."""
+    if not config.class_emoji_mode or guild is None:
+        return {}
+    by_name = {emoji.name.lower(): str(emoji) for emoji in guild.emojis}
+    resolved: dict[TF2Class, str] = {}
+    for cls in TF2Class:
+        target = config.class_emoji_names.get(cls.value, "").strip().lower()
+        if target and target in by_name:
+            resolved[cls] = by_name[target]
+    return resolved
+
+
+def _class_label(
+    cls: TF2Class, class_emojis: Mapping[TF2Class, str] | None
+) -> str:
+    if class_emojis and cls in class_emojis:
+        return class_emojis[cls]
+    return cls.value
 
 
 def format_timer_bar(
@@ -41,7 +66,12 @@ def _mention_or_name(user_id: int | None, session: PugSession) -> str:
     return f"<@{user_id}>"
 
 
-def format_draft_class_hints(player: Player, session: PugSession) -> str:
+def format_draft_class_hints(
+    player: Player,
+    session: PugSession,
+    *,
+    class_emojis: Mapping[TF2Class, str] | None = None,
+) -> str:
     """Format compact ⭐ (strong open class) and ⛔ (active Tadpole ban) hints for drafting."""
     if player.is_tadpole or not player.banned_classes:
         return ""
@@ -54,18 +84,29 @@ def format_draft_class_hints(player: Player, session: PugSession) -> str:
     open_classes = set(session.active_team.open_classes())
     strong_open = (set(player.banned_classes) - active_bans) & open_classes
 
+    sep = " " if class_emojis else ", "
     parts: list[str] = []
     if strong_open:
-        names = ", ".join(c.value for c in sorted(strong_open, key=lambda c: c.value))
+        names = sep.join(
+            _class_label(c, class_emojis)
+            for c in sorted(strong_open, key=lambda c: c.value)
+        )
         parts.append(f"⭐ {names}")
     if active_bans:
-        names = ", ".join(c.value for c in sorted(active_bans, key=lambda c: c.value))
+        names = sep.join(
+            _class_label(c, class_emojis)
+            for c in sorted(active_bans, key=lambda c: c.value)
+        )
         parts.append(f"⛔ {names}")
     return " · ".join(parts)
 
 
 def _format_player_tag(
-    player: Player, session: PugSession, *, show_draft_hints: bool = False
+    player: Player,
+    session: PugSession,
+    *,
+    show_draft_hints: bool = False,
+    class_emojis: Mapping[TF2Class, str] | None = None,
 ) -> str:
     badges: list[str] = []
     if player.is_tadpole:
@@ -78,15 +119,27 @@ def _format_player_tag(
 
     hints = ""
     if show_draft_hints:
-        hint_text = format_draft_class_hints(player, session)
+        hint_text = format_draft_class_hints(
+            player, session, class_emojis=class_emojis
+        )
         if hint_text:
             hints = f" ({hint_text})"
     return f"{_mention_or_name(player.user_id, session)}{badge_str}{hints}"
 
 
-def _format_team_roster(team: Team, session: PugSession) -> str:
+def _format_team_roster(
+    team: Team,
+    session: PugSession,
+    *,
+    class_emojis: Mapping[TF2Class, str] | None = None,
+) -> str:
     lines: list[str] = []
     for cls in TF2Class:
+        prefix = (
+            f"{class_emojis[cls]}"
+            if class_emojis and cls in class_emojis
+            else f"**{cls.value}:**"
+        )
         player = team.roster.get(cls)
         if player is not None:
             icons = ""
@@ -99,10 +152,10 @@ def _format_team_roster(team: Team, session: PugSession) -> str:
             if player.user_id in session.auto_picked_ids:
                 icons += " 🎲"
             lines.append(
-                f"**{cls.value}:** {_mention_or_name(player.user_id, session)}{icons}"
+                f"{prefix} {_mention_or_name(player.user_id, session)}{icons}"
             )
         else:
-            lines.append(f"**{cls.value}:** —")
+            lines.append(f"{prefix} —")
     return "\n".join(lines)
 
 
@@ -118,6 +171,7 @@ def build_pug_embed(
     captain_override_unlocked: bool = False,
     status_note: str | None = None,
     reused_server: bool = False,
+    class_emojis: Mapping[TF2Class, str] | None = None,
 ) -> discord.Embed:
     """Build the live status embed for the current PUG phase."""
     timer = format_timer_bar(deadline_ts, total_seconds)
@@ -193,10 +247,14 @@ def build_pug_embed(
             color=discord.Color.blue(),
         )
         embed.add_field(
-            name="🔵 BLU", value=_format_team_roster(session.blu, session), inline=True
+            name="🔵 BLU",
+            value=_format_team_roster(session.blu, session, class_emojis=class_emojis),
+            inline=True,
         )
         embed.add_field(
-            name="🔴 RED", value=_format_team_roster(session.red, session), inline=True
+            name="🔴 RED",
+            value=_format_team_roster(session.red, session, class_emojis=class_emojis),
+            inline=True,
         )
 
     elif session.phase in (PugPhase.DRAFT_PLAYER_PICK, PugPhase.DRAFT_CLASS_PICK):
@@ -232,17 +290,23 @@ def build_pug_embed(
             color=color,
         )
         embed.add_field(
-            name="🔵 BLU", value=_format_team_roster(session.blu, session), inline=True
+            name="🔵 BLU",
+            value=_format_team_roster(session.blu, session, class_emojis=class_emojis),
+            inline=True,
         )
         embed.add_field(
-            name="🔴 RED", value=_format_team_roster(session.red, session), inline=True
+            name="🔴 RED",
+            value=_format_team_roster(session.red, session, class_emojis=class_emojis),
+            inline=True,
         )
 
         if session.mode == PugMode.RESTRICTED:
             tad_classes = session.tadpole_classes_played()
             if tad_classes:
-                tad_text = ", ".join(
-                    c.value for c in sorted(tad_classes, key=lambda c: c.value)
+                sep = " " if class_emojis else ", "
+                tad_text = sep.join(
+                    _class_label(c, class_emojis)
+                    for c in sorted(tad_classes, key=lambda c: c.value)
                 )
                 embed.add_field(
                     name="🐸 Tadpole Classes", value=tad_text, inline=False
@@ -251,7 +315,10 @@ def build_pug_embed(
         if session.unpicked_ids:
             pool_lines = [
                 _format_player_tag(
-                    session.players[uid], session, show_draft_hints=True
+                    session.players[uid],
+                    session,
+                    show_draft_hints=True,
+                    class_emojis=class_emojis,
                 )
                 for uid in session.unpicked_ids
             ]
@@ -268,10 +335,14 @@ def build_pug_embed(
             color=discord.Color.green(),
         )
         embed.add_field(
-            name="🔵 BLU", value=_format_team_roster(session.blu, session), inline=True
+            name="🔵 BLU",
+            value=_format_team_roster(session.blu, session, class_emojis=class_emojis),
+            inline=True,
         )
         embed.add_field(
-            name="🔴 RED", value=_format_team_roster(session.red, session), inline=True
+            name="🔴 RED",
+            value=_format_team_roster(session.red, session, class_emojis=class_emojis),
+            inline=True,
         )
 
     elif session.phase == PugPhase.BOOKING:
@@ -298,10 +369,14 @@ def build_pug_embed(
             color=discord.Color.brand_green(),
         )
         embed.add_field(
-            name="🔵 BLU", value=_format_team_roster(session.blu, session), inline=True
+            name="🔵 BLU",
+            value=_format_team_roster(session.blu, session, class_emojis=class_emojis),
+            inline=True,
         )
         embed.add_field(
-            name="🔴 RED", value=_format_team_roster(session.red, session), inline=True
+            name="🔴 RED",
+            value=_format_team_roster(session.red, session, class_emojis=class_emojis),
+            inline=True,
         )
 
     else:
@@ -320,6 +395,7 @@ def build_finished_embed(
     *,
     reason: str,
     returned_vc_count: int = 0,
+    class_emojis: Mapping[TF2Class, str] | None = None,
 ) -> discord.Embed:
     """Build the archived embed replacing the Live PUG message once a match ends."""
     embed = discord.Embed(
@@ -328,9 +404,13 @@ def build_finished_embed(
         color=discord.Color.dark_grey(),
     )
     embed.add_field(
-        name="🔵 BLU", value=_format_team_roster(session.blu, session), inline=True
+        name="🔵 BLU",
+        value=_format_team_roster(session.blu, session, class_emojis=class_emojis),
+        inline=True,
     )
     embed.add_field(
-        name="🔴 RED", value=_format_team_roster(session.red, session), inline=True
+        name="🔴 RED",
+        value=_format_team_roster(session.red, session, class_emojis=class_emojis),
+        inline=True,
     )
     return embed

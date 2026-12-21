@@ -41,6 +41,9 @@ reuse_server = false
 [dev]
 dev_mode = true
 mock_serveme = true
+
+[display]
+class_emoji_mode = true
 """.strip(),
         encoding="utf-8",
     )
@@ -64,3 +67,6 @@ mock_serveme = true
     assert cfg.reuse_server is False
     assert cfg.dev_mode is True
     assert cfg.mock_serveme is True
+    assert cfg.class_emoji_mode is True
+    assert cfg.class_emoji_names["Demoman"] == "demo"
+    assert cfg.class_emoji_names["Engineer"] == "engi"
