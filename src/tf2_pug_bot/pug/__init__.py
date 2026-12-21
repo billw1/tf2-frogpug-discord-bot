@@ -3,6 +3,7 @@
 from tf2_pug_bot.pug.engine import PugError, PugSession
 from tf2_pug_bot.pug.history import PugHistoryStore
 from tf2_pug_bot.pug.models import (
+    DraftOrder,
     Player,
     PugMode,
     PugPhase,
@@ -13,6 +14,7 @@ from tf2_pug_bot.pug.models import (
 )
 
 __all__ = [
+    "DraftOrder",
     "Player",
     "PugError",
     "PugHistoryStore",

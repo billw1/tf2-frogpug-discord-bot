@@ -23,6 +23,7 @@ from tf2_pug_bot.config import BotConfig
 from tf2_pug_bot.pug.engine import PugError, PugSession
 from tf2_pug_bot.pug.history import PugHistoryStore
 from tf2_pug_bot.pug.models import (
+    DraftOrder,
     Player,
     PugMode,
     PugPhase,
@@ -284,9 +285,15 @@ class PugCog(commands.Cog):
             self._cancel_tasks(prev_state)
             await self._clear_ping(prev_state)
 
+        try:
+            draft_order = DraftOrder(self.config.draft_order)
+        except ValueError:
+            draft_order = DraftOrder.SNAKE
+
         prev_meds = frozenset(self.history.get_prev_med_ids(channel.guild.id))
         session = PugSession(
             team_size=self.config.team_size,
+            draft_order=draft_order,
             map_pool=self.config.map_pool,
             prev_med_ids=prev_meds,
             allow_tadpole_demo_sniper=allow_tadpole_demo_sniper,

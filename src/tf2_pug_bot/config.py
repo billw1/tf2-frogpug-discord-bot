@@ -124,6 +124,7 @@ class BotConfig:
     class_ban_role_prefix: str = "⛔"
 
     team_size: int = 9
+    draft_order: str = "snake"
     ready_up_timeout: int = 180
     mode_vote_timeout: int = 30
     captain_volunteer_timeout: int = 60
@@ -243,6 +244,9 @@ class BotConfig:
                 toml_data, "roles", "class_ban_prefix", "CLASS_BAN_ROLE_PREFIX", "⛔"
             ),
             team_size=_pick_int(toml_data, "pug", "team_size", "TEAM_SIZE", 9),
+            draft_order=_pick_str(
+                toml_data, "pug", "draft_order", "DRAFT_ORDER", "snake"
+            ).lower(),
             ready_up_timeout=_pick_int(
                 toml_data, "timers", "ready_up", "READY_UP_TIMEOUT", 180
             ),

@@ -10,6 +10,7 @@ import pytest
 from tf2_pug_bot.pug.engine import PugError, PugSession
 from tf2_pug_bot.pug.history import PugHistoryStore
 from tf2_pug_bot.pug.models import (
+    DraftOrder,
     Player,
     PugMode,
     PugPhase,
@@ -242,19 +243,17 @@ def test_restricted_draft_priority_and_dynamic_tadpole_class_bans() -> None:
     # Tadpole (3) picks Scout on BLU
     session.pick_drafted_class(3, TF2Class.SCOUT)
     assert session.phase == PugPhase.DRAFT_PLAYER_PICK
-    assert session.active_team.name == "RED"  # XYXYXY flip!
+    assert session.active_team.name == "RED"  # Snake: BLU -> RED
 
     # Tier 2: Previous-map Medic (4) must be picked next
     with pytest.raises(PugError):
         session.draft_player(red_cap, 5)
     session.draft_player(red_cap, 4)
     session.pick_drafted_class(4, TF2Class.HEAVY)
-    assert session.active_team.name == "BLU"
+    assert session.active_team.name == "RED"  # Snake: RED gets back-to-back pick!
 
-    # Tier 3: Remaining players (5, 6). BLU picks 6 -> 5 is auto-drafted to RED!
-    session.draft_player(blu_cap, 6)
-    session.pick_drafted_class(6, TF2Class.MEDIC)
-    assert session.active_team.name == "RED"
+    # Tier 3: Remaining players (5, 6). RED picks 5.
+    session.draft_player(red_cap, 5)
     assert session.phase == PugPhase.DRAFT_CLASS_PICK
     assert session.pending_player_id == 5
 
@@ -263,6 +262,12 @@ def test_restricted_draft_priority_and_dynamic_tadpole_class_bans() -> None:
         session.pick_drafted_class(5, TF2Class.SCOUT)
     # Pyro is NOT played by any Tadpole, so 5 CAN pick Pyro even though they have ⛔pyro!
     session.pick_drafted_class(5, TF2Class.PYRO)
+
+    # Player 6 is auto-drafted to BLU (final snake pick)
+    assert session.active_team.name == "BLU"
+    assert session.phase == PugPhase.DRAFT_CLASS_PICK
+    assert session.pending_player_id == 6
+    session.pick_drafted_class(6, TF2Class.MEDIC)
 
     assert session.phase == PugPhase.MAP_VOTE
     assert session.medic_user_ids() == [6]
@@ -448,13 +453,73 @@ def test_full_9v9_last_pick_auto_assigns_team_and_class() -> None:
     assert session.blu.open_classes() == [TF2Class.SPY]
     assert session.red.open_classes() == [TF2Class.SPY]
 
-    # BLU captain drafts player 17 -> auto-assigned BLU Spy AND player 18 auto-assigned RED Spy -> MAP_VOTE!
-    assert session.blu.captain_id is not None
-    phase = session.draft_player(session.blu.captain_id, 17)
+    # In default snake draft, pick #15 is RED and pick #16 is BLU.
+    # RED captain drafts player 17 -> auto-assigned RED Spy AND player 18 auto-assigned BLU Spy -> MAP_VOTE!
+    assert session.active_team.name == "RED"
+    assert session.red.captain_id is not None
+    phase = session.draft_player(session.red.captain_id, 17)
     assert phase == PugPhase.MAP_VOTE
-    assert session.blu.class_of(17) == TF2Class.SPY
-    assert session.red.class_of(18) == TF2Class.SPY
+    assert session.red.class_of(17) == TF2Class.SPY
+    assert session.blu.class_of(18) == TF2Class.SPY
     assert session.unpicked_ids == []
+
+
+def test_snake_draft_16_pick_order() -> None:
+    session = PugSession(team_size=9, draft_order=DraftOrder.SNAKE)
+    players = _make_players(18)
+    _advance_to_mode_vote(session, players)
+    session.finalize_mode_vote()
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    session.pick_captain_class(1, TF2Class.SCOUT)
+    session.pick_captain_class(2, TF2Class.SCOUT)
+
+    remaining_classes = [c for c in TF2Class if c != TF2Class.SCOUT]
+    observed_order: list[str] = []
+    for idx in range(15):
+        observed_order.append(session.active_team.name)
+        cap_id = session.active_team.captain_id
+        assert cap_id is not None
+        target_id = session.unpicked_ids[0]
+        phase = session.draft_player(cap_id, target_id)
+        if phase == PugPhase.DRAFT_CLASS_PICK:
+            session.pick_drafted_class(target_id, remaining_classes[idx // 2])
+    # 16th pick was auto-assigned to the remaining team
+    observed_order.append("BLU" if session.blu.class_of(18) == TF2Class.SPY else "RED")
+
+    assert observed_order == [
+        "BLU", "RED", "RED", "BLU",
+        "BLU", "RED", "RED", "BLU",
+        "BLU", "RED", "RED", "BLU",
+        "BLU", "RED", "RED", "BLU",
+    ]
+    assert session.phase == PugPhase.MAP_VOTE
+
+
+def test_alternating_draft_order_option() -> None:
+    session = PugSession(team_size=9, draft_order=DraftOrder.ALTERNATING)
+    players = _make_players(18)
+    _advance_to_mode_vote(session, players)
+    session.finalize_mode_vote()
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    session.pick_captain_class(1, TF2Class.SCOUT)
+    session.pick_captain_class(2, TF2Class.SCOUT)
+
+    remaining_classes = [c for c in TF2Class if c != TF2Class.SCOUT]
+    observed_order: list[str] = []
+    for idx in range(15):
+        observed_order.append(session.active_team.name)
+        cap_id = session.active_team.captain_id
+        assert cap_id is not None
+        target_id = session.unpicked_ids[0]
+        phase = session.draft_player(cap_id, target_id)
+        if phase == PugPhase.DRAFT_CLASS_PICK:
+            session.pick_drafted_class(target_id, remaining_classes[idx // 2])
+    observed_order.append("BLU" if session.blu.class_of(18) == TF2Class.SPY else "RED")
+
+    assert observed_order == ["BLU", "RED"] * 8
+    assert session.phase == PugPhase.MAP_VOTE
 
 
 def test_auto_pick_marks_dice_and_auto_picks_drafted_class() -> None:

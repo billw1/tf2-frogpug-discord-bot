@@ -28,6 +28,7 @@ class_ban_prefix = "🚫"
 
 [pug]
 team_size = 3
+draft_order = "alternating"
 maps = ["pl_upward_f12", "koth_product_final"]
 
 [timers]
@@ -60,6 +61,7 @@ class_emoji_mode = true
     assert cfg.experienced_role_name == "Vet"
     assert cfg.class_ban_role_prefix == "🚫"
     assert cfg.team_size == 3
+    assert cfg.draft_order == "alternating"
     assert cfg.map_pool == ("pl_upward_f12", "koth_product_final")
     assert cfg.ready_up_timeout == 90
     assert cfg.draft_pick_timeout == 75

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from tf2_pug_bot.config import DEFAULT_MAP_POOL
 from tf2_pug_bot.pug.models import (
     TADPOLE_RESTRICTED_CLASSES,
+    DraftOrder,
     Player,
     PugMode,
     PugPhase,
@@ -26,6 +27,7 @@ class PugSession:
     """Manages the complete lifecycle of one TF2 Highlander PUG."""
 
     team_size: int = 9
+    draft_order: DraftOrder = DraftOrder.SNAKE
     map_pool: tuple[str, ...] = DEFAULT_MAP_POOL
     prev_med_ids: frozenset[int] = frozenset()
     allow_tadpole_demo_sniper: bool = False
@@ -41,6 +43,7 @@ class PugSession:
     blu: Team = field(default_factory=lambda: Team("BLU"))
     red: Team = field(default_factory=lambda: Team("RED"))
     active_team_name: str = "BLU"
+    draft_picks_made: int = 0
     pending_player_id: int | None = None
     unpicked_ids: list[int] = field(default_factory=list)
     auto_picked_ids: set[int] = field(default_factory=set)
@@ -253,6 +256,7 @@ class PugSession:
             if uid not in {first_cap.user_id, second_cap.user_id}
         ]
         self.active_team_name = "BLU"
+        self.draft_picks_made = 0
         self.pending_player_id = None
         self.phase = PugPhase.CAPTAIN_CLASS_PICK
         return first_cap, second_cap
@@ -283,7 +287,7 @@ class PugSession:
         - Class must be open on `team`.
         - Tadpoles cannot pick Demoman or Sniper in BOTH modes (unless overridden).
         - In RESTRICTED mode:
-          - Captains cannot pick any class in their `banned_classes`.
+          - Captains may pick any class.
           - Non-Tadpole drafted players cannot pick any class in
             `player.banned_classes & tadpole_classes_played()`.
         - If all open classes would be blocked (edge case on final pick), falls back
@@ -374,7 +378,7 @@ class PugSession:
         return picked
 
     # ------------------------------------------------------------------
-    # Phase 6: XYXYXY Draft + Per-Pick Class Selection
+    # Phase 6: Draft (Snake or Alternating) + Per-Pick Class Selection
     # ------------------------------------------------------------------
 
     def eligible_draft_players(self) -> tuple[str, list[Player]]:
@@ -423,14 +427,21 @@ class PugSession:
         self.phase = PugPhase.DRAFT_CLASS_PICK
         return self.phase
 
+    def _team_for_pick_index(self, pick_index: int) -> str:
+        """Return 'BLU' or 'RED' for the 0-based draft pick index."""
+        if self.draft_order == DraftOrder.SNAKE:
+            return "BLU" if (pick_index % 4) in (0, 3) else "RED"
+        return "BLU" if (pick_index % 2) == 0 else "RED"
+
     def _advance_after_class_picked(self) -> PugPhase:
         """Advance turn after a drafted player receives their class, auto-placing the last pick."""
+        self.draft_picks_made += 1
         if not self.unpicked_ids:
             self.phase = PugPhase.MAP_VOTE
             self.map_votes.clear()
             return self.phase
 
-        self.active_team_name = "RED" if self.active_team_name == "BLU" else "BLU"
+        self.active_team_name = self._team_for_pick_index(self.draft_picks_made)
 
         # If only 1 unpicked player remains, auto-draft them to the remaining team
         if len(self.unpicked_ids) == 1:

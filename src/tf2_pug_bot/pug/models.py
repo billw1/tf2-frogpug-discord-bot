@@ -61,6 +61,13 @@ class PugMode(StrEnum):
     UNRESTRICTED = "unrestricted"
 
 
+class DraftOrder(StrEnum):
+    """Captain pick order during the draft."""
+
+    SNAKE = "snake"
+    ALTERNATING = "alternating"
+
+
 class PugPhase(StrEnum):
     """Lifecycle phases of a single PUG session."""
 
