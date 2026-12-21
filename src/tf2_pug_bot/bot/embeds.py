@@ -171,6 +171,7 @@ def build_pug_embed(
     captain_override_unlocked: bool = False,
     status_note: str | None = None,
     reused_server: bool = False,
+    dm_connect: bool = False,
     class_emojis: Mapping[TF2Class, str] | None = None,
 ) -> discord.Embed:
     """Build the live status embed for the current PUG phase."""
@@ -261,9 +262,12 @@ def build_pug_embed(
         team = session.active_team
         if session.phase == PugPhase.DRAFT_PLAYER_PICK:
             tier_label, _ = session.eligible_draft_players()
-            priority = f" • Priority: **{tier_label}**" if tier_label else ""
+            priority = f"\nPriority: **{tier_label}**" if tier_label else ""
             suffix = f"\n{timer}" if timer else ""
-            prompt = f"**{team.name}** ({_mention_or_name(team.captain_id, session)}) — pick a player{priority}{suffix}"
+            prompt = (
+                f"### 👉 {team.name} Captain ({_mention_or_name(team.captain_id, session)}) — Pick a Player"
+                f"{priority}{suffix}"
+            )
             color = discord.Color.blue() if team.name == "BLU" else discord.Color.red()
         else:
             suffix = f"\n{timer}" if timer else ""
@@ -274,13 +278,13 @@ def build_pug_embed(
             )
             if captain_override_unlocked:
                 prompt = (
-                    f"{_mention_or_name(session.pending_player_id, session)}{auto_badge} → **{team.name}** "
-                    f"— captain override{suffix}"
+                    f"### ⏱️ {team.name} Captain Override ({_mention_or_name(team.captain_id, session)})\n"
+                    f"Pick class for {_mention_or_name(session.pending_player_id, session)}{auto_badge}{suffix}"
                 )
             else:
                 prompt = (
-                    f"{_mention_or_name(session.pending_player_id, session)}{auto_badge} → **{team.name}** "
-                    f"— pick class{suffix}"
+                    f"### 🎯 {_mention_or_name(session.pending_player_id, session)}{auto_badge} — Pick Your Class ({team.name})"
+                    f"{suffix}"
                 )
             color = discord.Color.purple()
 
@@ -355,9 +359,14 @@ def build_pug_embed(
     elif session.phase == PugPhase.LIVE:
         srv = session.server
         reused_tag = " *(reused)*" if reused_server else ""
+        connect_hint = (
+            "Connect info DM'd (or click **Connect** below)."
+            if dm_connect
+            else "Click **Connect** below for server info."
+        )
         desc_lines = [
             f"**Server:** {srv.server_name if srv else 'N/A'}{reused_tag}",
-            "Connect info DM'd (or click **Connect** below).",
+            connect_hint,
         ]
         if srv and srv.stv_connect:
             desc_lines.append(f"**STV:** `{srv.stv_connect}`")

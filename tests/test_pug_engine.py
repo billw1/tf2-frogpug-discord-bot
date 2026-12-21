@@ -153,7 +153,7 @@ def test_same_tier_captains_randomize_first_pick() -> None:
     assert blu_winners == {1, 2}
 
 
-def test_restricted_captain_cannot_pick_banned_class() -> None:
+def test_restricted_captain_can_pick_any_class() -> None:
     session = PugSession(team_size=2)
     players = _make_players(
         4,
@@ -173,11 +173,8 @@ def test_restricted_captain_cannot_pick_banned_class() -> None:
     session.volunteer_captain(2)
     assert session.phase == PugPhase.CAPTAIN_CLASS_PICK
 
-    # Captain 1 is banned from Scout (which a Tadpole can play), so Scout is blocked
-    with pytest.raises(PugError):
-        session.pick_captain_class(1, TF2Class.SCOUT)
-    # Sniper cannot be played by Tadpoles (default rules), so Captain 1 CAN pick Sniper!
-    session.pick_captain_class(1, TF2Class.SNIPER)
+    # Captains pick before Tadpoles and may pick any class (even one they have ⛔ for)
+    session.pick_captain_class(1, TF2Class.SCOUT)
     session.pick_captain_class(2, TF2Class.PYRO)
 
     assert session.phase == PugPhase.DRAFT_PLAYER_PICK

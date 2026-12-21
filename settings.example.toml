@@ -7,6 +7,8 @@ pug_channel_id = 0
 lobby_voice_channel_id = 0
 blu_voice_channel_id = 0
 red_voice_channel_id = 0
+# false = players click the ephemeral Connect button instead of receiving DMs
+dm_connect = false
 
 [roles]
 tadpole = "Tadpole"

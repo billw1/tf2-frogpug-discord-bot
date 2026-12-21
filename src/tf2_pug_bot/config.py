@@ -116,6 +116,7 @@ class BotConfig:
     lobby_voice_channel_id: int | None = None
     blu_voice_channel_id: int | None = None
     red_voice_channel_id: int | None = None
+    dm_connect: bool = False
 
     tadpole_role_name: str = "Tadpole"
     experienced_role_name: str = "Experienced"
@@ -225,6 +226,9 @@ class BotConfig:
             ),
             red_voice_channel_id=_pick_optional_id(
                 toml_data, "discord", "red_voice_channel_id", "RED_VOICE_CHANNEL_ID"
+            ),
+            dm_connect=_pick_bool(
+                toml_data, "discord", "dm_connect", "DM_CONNECT", False
             ),
             tadpole_role_name=_pick_str(
                 toml_data, "roles", "tadpole", "TADPOLE_ROLE_NAME", "Tadpole"

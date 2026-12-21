@@ -295,17 +295,8 @@ class PugSession:
         if player.is_tadpole and not self.allow_tadpole_demo_sniper:
             allowed = [c for c in allowed if c not in TADPOLE_RESTRICTED_CLASSES]
 
-        if self.mode == PugMode.RESTRICTED and not player.is_tadpole:
-            if is_captain_pick:
-                has_tadpoles = any(p.is_tadpole for p in self.players.values())
-                if has_tadpoles:
-                    blocked = set(player.banned_classes)
-                    if not self.allow_tadpole_demo_sniper:
-                        blocked -= TADPOLE_RESTRICTED_CLASSES
-                else:
-                    blocked = set()
-            else:
-                blocked = set(player.banned_classes) & self.tadpole_classes_played()
+        if self.mode == PugMode.RESTRICTED and not player.is_tadpole and not is_captain_pick:
+            blocked = set(player.banned_classes) & self.tadpole_classes_played()
             allowed = [c for c in allowed if c not in blocked]
 
         if not allowed:

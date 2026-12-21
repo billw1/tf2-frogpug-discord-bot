@@ -58,12 +58,15 @@ _ACTIVE_EMBED_PREFIXES: tuple[str, ...] = (
 )
 
 
+_PING_PREFIXES: tuple[str, ...] = ("🔔", "👑", "👉", "🎯", "⏱️")
+
+
 def is_stale_pug_message(msg: discord.Message, bot_user_id: int) -> bool:
-    """Return True if `msg` is a stale active/cancelled PUG message (never a finished archive)."""
+    """Return True if `msg` is a stale active/cancelled PUG or ping message (never a finished archive)."""
     if msg.author.id != bot_user_id:
         return False
     if not msg.embeds:
-        return False
+        return bool(msg.content and msg.content.startswith(_PING_PREFIXES))
     title = msg.embeds[0].title or ""
     if title.startswith(("🏁 Finished", "🏁 PUG Finished")):
         return False
@@ -104,6 +107,7 @@ def member_to_player(member: discord.Member, config: BotConfig) -> Player:
 class ChannelPugState:
     session: PugSession
     message: discord.Message | None = None
+    ping_message: discord.Message | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     timer_task: asyncio.Task[None] | None = None
     monitor_task: asyncio.Task[None] | None = None
@@ -147,6 +151,7 @@ class PugCog(commands.Cog):
     async def cog_unload(self) -> None:
         for state in self.channels.values():
             self._cancel_tasks(state)
+            await self._clear_ping(state)
             if state.message is not None:
                 try:
                     await state.message.delete()
@@ -235,6 +240,36 @@ class PugCog(commands.Cog):
             text += "*(SDR string will appear under **Connect** once server finishes booting.)*"
         return text
 
+    @staticmethod
+    def _display_mention(session: PugSession, user_id: int | None) -> str:
+        if user_id is None:
+            return "—"
+        if user_id < 0:
+            player = session.players.get(user_id)
+            return f"**{player.display_name}**" if player else f"**Sim#{abs(user_id)}**"
+        return f"<@{user_id}>"
+
+    async def _clear_ping(self, state: ChannelPugState) -> None:
+        if state.ping_message is not None:
+            try:
+                await state.ping_message.delete()
+            except discord.HTTPException:
+                pass
+            state.ping_message = None
+
+    async def _set_ping(
+        self,
+        channel: discord.TextChannel,
+        state: ChannelPugState,
+        text: str | None,
+    ) -> None:
+        await self._clear_ping(state)
+        if text:
+            try:
+                state.ping_message = await channel.send(text)
+            except discord.HTTPException as exc:
+                logger.warning("Failed to send ping message: %s", exc)
+
     async def open_new_queue(
         self,
         channel: discord.TextChannel,
@@ -246,6 +281,7 @@ class PugCog(commands.Cog):
         prev_state = self.channels.get(channel.id)
         if prev_state is not None:
             self._cancel_tasks(prev_state)
+            await self._clear_ping(prev_state)
 
         prev_meds = frozenset(self.history.get_prev_med_ids(channel.guild.id))
         session = PugSession(
@@ -259,7 +295,10 @@ class PugCog(commands.Cog):
 
         class_emojis = resolve_class_emojis(channel.guild, self.config)
         embed = build_pug_embed(
-            session, status_note=status_note, class_emojis=class_emojis
+            session,
+            status_note=status_note,
+            dm_connect=self.config.dm_connect,
+            class_emojis=class_emojis,
         )
         view = build_view_for_phase(
             self, channel.id, session, class_emojis=class_emojis
@@ -275,8 +314,6 @@ class PugCog(commands.Cog):
         state: ChannelPugState,
         *,
         status_note: str | None = None,
-        content: str | None = None,
-        bump: bool = False,
     ) -> None:
         class_emojis = resolve_class_emojis(channel.guild, self.config)
         embed = build_pug_embed(
@@ -286,6 +323,7 @@ class PugCog(commands.Cog):
             captain_override_unlocked=state.captain_override_unlocked,
             status_note=status_note,
             reused_server=state.reused_server,
+            dm_connect=self.config.dm_connect,
             class_emojis=class_emojis,
         )
         # Reuse static views within the same phase when editing in place
@@ -297,8 +335,7 @@ class PugCog(commands.Cog):
             PugPhase.LIVE,
         }
         if (
-            not bump
-            and state.session.phase in static_phases
+            state.session.phase in static_phases
             and state.view_phase == state.session.phase
             and state.current_view is not None
         ):
@@ -310,25 +347,13 @@ class PugCog(commands.Cog):
             state.view_phase = state.session.phase
             state.current_view = view
 
-        if bump:
-            old_msg = state.message
-            state.message = await channel.send(
-                content=content, embed=embed, view=view
-            )
-            if old_msg is not None:
-                try:
-                    await old_msg.delete()
-                except discord.HTTPException:
-                    pass
-            return
-
         if state.message is not None:
             try:
-                await state.message.edit(embed=embed, view=view)
+                await state.message.edit(content=None, embed=embed, view=view)
                 return
             except discord.HTTPException as exc:
                 logger.warning("Failed to edit PUG message, sending new one: %s", exc)
-        state.message = await channel.send(content=content, embed=embed, view=view)
+        state.message = await channel.send(embed=embed, view=view)
 
     def _schedule_phase_timer(
         self,
@@ -376,6 +401,8 @@ class PugCog(commands.Cog):
         state.captain_override_unlocked = False
         self._cancel_timer(state)
 
+        ping: str | None = None
+
         if session.phase == PugPhase.READY_UP:
             self._schedule_phase_timer(
                 channel,
@@ -384,14 +411,9 @@ class PugCog(commands.Cog):
                 self._on_ready_timeout,
             )
             real_ids = [uid for uid in session.players if uid > 0]
-            ping = (
-                f"🔔 **Ready up!** {' '.join(f'<@{uid}>' for uid in real_ids)}"
-                if real_ids
-                else None
-            )
-            await self._refresh_message(
-                channel, state, status_note=status_note, content=ping, bump=True
-            )
+            if real_ids:
+                ping = f"🔔 **Ready up!** {' '.join(f'<@{uid}>' for uid in real_ids)}"
+            await self._refresh_message(channel, state, status_note=status_note)
 
         elif session.phase == PugPhase.MODE_VOTE:
             self._schedule_phase_timer(
@@ -400,9 +422,7 @@ class PugCog(commands.Cog):
                 self.config.mode_vote_timeout,
                 self._on_mode_vote_timeout,
             )
-            await self._refresh_message(
-                channel, state, status_note=status_note, bump=True
-            )
+            await self._refresh_message(channel, state, status_note=status_note)
 
         elif session.phase == PugPhase.CAPTAIN_VOLUNTEER:
             self._schedule_phase_timer(
@@ -411,9 +431,7 @@ class PugCog(commands.Cog):
                 self.config.captain_volunteer_timeout,
                 self._on_captain_volunteer_timeout,
             )
-            await self._refresh_message(
-                channel, state, status_note=status_note, bump=True
-            )
+            await self._refresh_message(channel, state, status_note=status_note)
 
         elif session.phase == PugPhase.CAPTAIN_CLASS_PICK:
             self._schedule_phase_timer(
@@ -422,24 +440,16 @@ class PugCog(commands.Cog):
                 self.config.draft_pick_timeout,
                 self._on_captain_class_timeout,
             )
-            blu_label = (
-                f"<@{session.blu.captain_id}>"
-                if session.blu.captain_id and session.blu.captain_id > 0
-                else f"**{session.players[session.blu.captain_id].display_name}**"
-                if session.blu.captain_id is not None
-                else "BLU"
-            )
-            red_label = (
-                f"<@{session.red.captain_id}>"
-                if session.red.captain_id and session.red.captain_id > 0
-                else f"**{session.players[session.red.captain_id].display_name}**"
-                if session.red.captain_id is not None
-                else "RED"
-            )
-            ping = f"👑 {blu_label} (**BLU**) & {red_label} (**RED**) — pick classes"
-            await self._refresh_message(
-                channel, state, status_note=status_note, content=ping, bump=True
-            )
+            real_caps = [
+                uid
+                for uid in (session.blu.captain_id, session.red.captain_id)
+                if uid is not None and uid > 0
+            ]
+            if real_caps:
+                blu_label = self._display_mention(session, session.blu.captain_id)
+                red_label = self._display_mention(session, session.red.captain_id)
+                ping = f"👑 {blu_label} (**BLU**) & {red_label} (**RED**) — pick your classes above!"
+            await self._refresh_message(channel, state, status_note=status_note)
 
         elif session.phase == PugPhase.DRAFT_PLAYER_PICK:
             self._schedule_phase_timer(
@@ -449,14 +459,9 @@ class PugCog(commands.Cog):
                 self._on_draft_pick_timeout,
             )
             cap_id = session.active_team.captain_id
-            ping = (
-                f"👉 <@{cap_id}> (**{session.active_team.name}**) — your pick"
-                if cap_id is not None and cap_id > 0
-                else None
-            )
-            await self._refresh_message(
-                channel, state, status_note=status_note, content=ping, bump=True
-            )
+            if cap_id is not None and cap_id > 0:
+                ping = f"👉 <@{cap_id}> — **your turn** to pick a player for **{session.active_team.name}**!"
+            await self._refresh_message(channel, state, status_note=status_note)
 
         elif session.phase == PugPhase.DRAFT_CLASS_PICK:
             self._schedule_phase_timer(
@@ -465,14 +470,9 @@ class PugCog(commands.Cog):
                 self.config.class_pick_timeout,
                 self._on_class_pick_timeout,
             )
-            ping = (
-                f"🎯 <@{session.pending_player_id}> (**{session.active_team.name}**) — pick class"
-                if session.pending_player_id is not None and session.pending_player_id > 0
-                else None
-            )
-            await self._refresh_message(
-                channel, state, status_note=status_note, content=ping, bump=True
-            )
+            if session.pending_player_id is not None and session.pending_player_id > 0:
+                ping = f"🎯 <@{session.pending_player_id}> — **your turn** to pick your class for **{session.active_team.name}**!"
+            await self._refresh_message(channel, state, status_note=status_note)
 
         elif session.phase == PugPhase.MAP_VOTE:
             self._schedule_phase_timer(
@@ -481,20 +481,16 @@ class PugCog(commands.Cog):
                 self.config.map_vote_timeout,
                 self._on_map_vote_timeout,
             )
-            await self._refresh_message(
-                channel, state, status_note=status_note, bump=True
-            )
+            await self._refresh_message(channel, state, status_note=status_note)
 
         elif session.phase == PugPhase.BOOKING:
-            await self._refresh_message(
-                channel, state, status_note=status_note, bump=True
-            )
+            await self._refresh_message(channel, state, status_note=status_note)
             asyncio.create_task(self._book_and_go_live(channel, state))
 
         else:
-            await self._refresh_message(
-                channel, state, status_note=status_note, bump=True
-            )
+            await self._refresh_message(channel, state, status_note=status_note)
+
+        await self._set_ping(channel, state, ping)
 
         # In DEV_MODE, automatically drive any simulated players (user_id < 0)
         if self.config.dev_mode and any(uid < 0 for uid in session.players):
@@ -580,16 +576,17 @@ class PugCog(commands.Cog):
                 self.config.class_pick_timeout,
                 self._on_captain_override_timeout,
             )
-            ping = (
-                f"⏱️ <@{state.session.pending_player_id}> timed out — "
-                f"<@{state.session.active_team.captain_id}> can override"
+            pending_label = self._display_mention(
+                state.session, state.session.pending_player_id
             )
-            await self._refresh_message(
-                channel,
-                state,
-                content=ping,
-                bump=True,
-            )
+            cap_id = state.session.active_team.captain_id
+            cap_label = self._display_mention(state.session, cap_id)
+            ping = f"⏱️ {pending_label} timed out — {cap_label} can override above!"
+            await self._refresh_message(channel, state)
+            await self._set_ping(channel, state, ping)
+
+            if self.config.dev_mode and cap_id is not None and cap_id < 0:
+                asyncio.create_task(self._drive_sim_players(channel, state))
 
     async def _on_captain_override_timeout(
         self, channel: discord.TextChannel, state: ChannelPugState
@@ -700,21 +697,25 @@ class PugCog(commands.Cog):
 
             state.reused_server = reused
             session.mark_live(server)
-            await self._refresh_message(channel, state, bump=True)
+            await self._clear_ping(state)
+            await self._refresh_message(channel, state)
 
             # 3. Move players in Lobby VC -> BLU / RED VCs
             moved = await move_teams_to_vc(channel.guild, session, self.config)
             if moved:
                 logger.info("Moved %d players into BLU/RED VCs", moved)
 
-            # 4. DM connect string to all participants
-            failed_dms = await self._dm_connect_strings(channel.guild, session, server)
-            if failed_dms:
-                mentions = " ".join(f"<@{uid}>" for uid in failed_dms)
-                await channel.send(
-                    f"📬 DMs closed for {mentions} — click **Connect** above.",
-                    delete_after=60,
+            # 4. Optionally DM connect string to all participants
+            if self.config.dm_connect:
+                failed_dms = await self._dm_connect_strings(
+                    channel.guild, session, server
                 )
+                if failed_dms:
+                    mentions = " ".join(f"<@{uid}>" for uid in failed_dms)
+                    await channel.send(
+                        f"📬 DMs closed for {mentions} — click **Connect** above.",
+                        delete_after=60,
+                    )
 
             # 5. Start background logs.tf + RCON match-end detector (skipped in MOCK_SERVEME mode)
             self._cancel_monitor(state)
@@ -824,6 +825,7 @@ class PugCog(commands.Cog):
 
                 elif session.phase == PugPhase.DRAFT_CLASS_PICK:
                     pending = session.pending_player_id
+                    cap_id = session.active_team.captain_id
                     if pending is not None and pending < 0:
                         allowed, _ = session.eligible_classes_for(
                             session.players[pending],
@@ -831,6 +833,22 @@ class PugCog(commands.Cog):
                             is_captain_pick=False,
                         )
                         session.pick_drafted_class(pending, random.choice(allowed))
+                    elif (
+                        pending is not None
+                        and state.captain_override_unlocked
+                        and cap_id is not None
+                        and cap_id < 0
+                    ):
+                        allowed, _ = session.eligible_classes_for(
+                            session.players[pending],
+                            session.active_team,
+                            is_captain_pick=False,
+                        )
+                        session.pick_drafted_class(
+                            cap_id,
+                            random.choice(allowed),
+                            allow_captain_override=True,
+                        )
 
                 elif session.phase == PugPhase.MAP_VOTE:
                     # Spread sim votes across up to 4 maps so none hits majority before you vote
@@ -968,6 +986,7 @@ class PugCog(commands.Cog):
             if state.session.phase != PugPhase.LIVE:
                 return
             self._cancel_tasks(state)
+            await self._clear_ping(state)
 
             meds = state.session.medic_user_ids()
             self.history.set_prev_med_ids(channel.guild.id, meds)
@@ -1423,6 +1442,7 @@ class PugCog(commands.Cog):
             return
         async with state.lock:
             self._cancel_tasks(state)
+            await self._clear_ping(state)
             state.session.phase = PugPhase.CANCELLED
             if interaction.channel.id in self.auto_reopen_channels and state.message:
                 try:
@@ -1514,7 +1534,11 @@ class PugCog(commands.Cog):
                 state,
                 status_note=f"Subbed {in_player.display_name} in for {out_player.display_name} ({slot})",
             )
-            if state.session.phase == PugPhase.LIVE and state.session.server:
+            if (
+                self.config.dm_connect
+                and state.session.phase == PugPhase.LIVE
+                and state.session.server
+            ):
                 try:
                     await in_player.send(
                         f"**Subbed into Highlander PUG** ({slot})\n"

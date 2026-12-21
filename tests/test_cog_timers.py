@@ -52,9 +52,15 @@ async def test_cancel_timer_and_monitor_do_not_self_cancel(tmp_path: Path) -> No
 def test_is_stale_pug_message_preserves_finished_archives() -> None:
     bot_id = 999
 
-    def _fake_msg(author_id: int, title: str | None, has_components: bool = False):
+    def _fake_msg(
+        author_id: int,
+        title: str | None,
+        has_components: bool = False,
+        content: str = "",
+    ):
         msg = MagicMock()
         msg.author.id = author_id
+        msg.content = content
         msg.components = [MagicMock()] if has_components else []
         if title is not None:
             embed = MagicMock()
@@ -72,15 +78,16 @@ def test_is_stale_pug_message_preserves_finished_archives() -> None:
         )
         is False
     )
-    # Other users' messages or plain text messages MUST be preserved
+    # Other users' messages or ordinary plain text messages MUST be preserved
     assert is_stale_pug_message(_fake_msg(123, "Highlander PUG (0/18)"), bot_id) is False
-    assert is_stale_pug_message(_fake_msg(bot_id, None), bot_id) is False
+    assert is_stale_pug_message(_fake_msg(bot_id, None, content="Hello"), bot_id) is False
 
-    # Stale active / cancelled messages MUST be cleaned up
+    # Stale active / cancelled / temporary ping messages MUST be cleaned up
     assert is_stale_pug_message(_fake_msg(bot_id, "Highlander PUG (3/18)", True), bot_id) is True
     assert is_stale_pug_message(_fake_msg(bot_id, "Draft — 🔒 Restricted", True), bot_id) is True
     assert is_stale_pug_message(_fake_msg(bot_id, "Live — koth_product_final (🔓 Unrestricted)", True), bot_id) is True
     assert is_stale_pug_message(_fake_msg(bot_id, "PUG Cancelled", False), bot_id) is True
+    assert is_stale_pug_message(_fake_msg(bot_id, None, content="👉 <@1> — **your turn**"), bot_id) is True
 
 
 def test_cli_timer_bar_and_draft_class_hints() -> None:
