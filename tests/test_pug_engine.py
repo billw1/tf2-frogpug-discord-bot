@@ -240,17 +240,19 @@ def test_restricted_draft_priority_and_dynamic_tadpole_class_bans() -> None:
     session.draft_player(blu_cap, 3)
     assert session.phase == PugPhase.DRAFT_CLASS_PICK
 
-    # Tadpole (3) picks Scout on BLU
+    # Tadpole (3) picks Scout on BLU.
+    # Because there is an odd number of Tadpoles (1) in Restricted snake mode,
+    # BLU (the team that took the extra Tadpole) restarts the non-Tadpole snake!
     session.pick_drafted_class(3, TF2Class.SCOUT)
     assert session.phase == PugPhase.DRAFT_PLAYER_PICK
-    assert session.active_team.name == "RED"  # Snake: BLU -> RED
+    assert session.active_team.name == "BLU"
 
     # Tier 2: Previous-map Medic (4) must be picked next
     with pytest.raises(PugError):
-        session.draft_player(red_cap, 5)
-    session.draft_player(red_cap, 4)
+        session.draft_player(blu_cap, 5)
+    session.draft_player(blu_cap, 4)
     session.pick_drafted_class(4, TF2Class.HEAVY)
-    assert session.active_team.name == "RED"  # Snake: RED gets back-to-back pick!
+    assert session.active_team.name == "RED"  # BLU is now full (3/3); RED gets picks 3 & 4
 
     # Tier 3: Remaining players (5, 6). RED picks 5.
     session.draft_player(red_cap, 5)
@@ -263,8 +265,8 @@ def test_restricted_draft_priority_and_dynamic_tadpole_class_bans() -> None:
     # Pyro is NOT played by any Tadpole, so 5 CAN pick Pyro even though they have ⛔pyro!
     session.pick_drafted_class(5, TF2Class.PYRO)
 
-    # Player 6 is auto-drafted to BLU (final snake pick)
-    assert session.active_team.name == "BLU"
+    # Player 6 is auto-drafted to RED (the only remaining open slot)
+    assert session.active_team.name == "RED"
     assert session.phase == PugPhase.DRAFT_CLASS_PICK
     assert session.pending_player_id == 6
     session.pick_drafted_class(6, TF2Class.MEDIC)
@@ -519,6 +521,92 @@ def test_alternating_draft_order_option() -> None:
     observed_order.append("BLU" if session.blu.class_of(18) == TF2Class.SPY else "RED")
 
     assert observed_order == ["BLU", "RED"] * 8
+    assert session.phase == PugPhase.MAP_VOTE
+
+
+@pytest.mark.parametrize(
+    ("tadpole_count", "expected_order"),
+    [
+        # 1 Tadpole (odd): BLU takes T1, then BLU restarts the non-Tadpole snake
+        (
+            1,
+            [
+                "BLU",
+                "BLU", "RED", "RED", "BLU",
+                "BLU", "RED", "RED", "BLU",
+                "BLU", "RED", "RED", "BLU",
+                "BLU", "RED", "RED",
+            ],
+        ),
+        # 2 Tadpoles (even): normal unbroken snake
+        (
+            2,
+            [
+                "BLU", "RED",
+                "RED", "BLU", "BLU", "RED",
+                "RED", "BLU", "BLU", "RED",
+                "RED", "BLU", "BLU", "RED",
+                "RED", "BLU",
+            ],
+        ),
+        # 3 Tadpoles (odd): BLU(T1), RED(T2), RED(T3), then RED restarts non-Tadpole snake;
+        # RED fills on pick #15 so BLU gets pick #16.
+        (
+            3,
+            [
+                "BLU", "RED", "RED",
+                "RED", "BLU", "BLU", "RED",
+                "RED", "BLU", "BLU", "RED",
+                "RED", "BLU", "BLU", "RED",
+                "BLU",
+            ],
+        ),
+    ],
+)
+def test_restricted_snake_odd_tadpole_compensation(
+    tadpole_count: int, expected_order: list[str]
+) -> None:
+    overrides = {uid: {"is_tadpole": True} for uid in range(3, 3 + tadpole_count)}
+    session = PugSession(team_size=9, draft_order=DraftOrder.SNAKE)
+    players = _make_players(18, overrides=overrides)
+    _advance_to_mode_vote(session, players)
+    for uid in range(1, 11):
+        session.cast_mode_vote(uid, PugMode.RESTRICTED)
+    assert session.mode == PugMode.RESTRICTED
+
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    session.pick_captain_class(1, TF2Class.SCOUT)
+    session.pick_captain_class(2, TF2Class.SCOUT)
+
+    observed_order: list[str] = []
+    while session.phase in (PugPhase.DRAFT_PLAYER_PICK, PugPhase.DRAFT_CLASS_PICK):
+        if session.phase == PugPhase.DRAFT_PLAYER_PICK:
+            observed_order.append(session.active_team.name)
+            cap_id = session.active_team.captain_id
+            assert cap_id is not None
+            _, eligible = session.eligible_draft_players()
+            target = eligible[0]
+            phase = session.draft_player(cap_id, target.user_id)
+            if phase == PugPhase.DRAFT_CLASS_PICK:
+                allowed, _ = session.eligible_classes_for(target, session.active_team)
+                session.pick_drafted_class(target.user_id, allowed[0])
+        else:
+            # Final player auto-drafted into class pick (if >1 class open)
+            observed_order.append(session.active_team.name)
+            assert session.pending_player_id is not None
+            target = session.players[session.pending_player_id]
+            allowed, _ = session.eligible_classes_for(target, session.active_team)
+            session.pick_drafted_class(target.user_id, allowed[0])
+
+    # If the 16th pick was auto-assigned directly to MAP_VOTE (1 open class), append its team
+    if len(observed_order) == 15:
+        last_team = "BLU" if session.blu.class_of(18) is not None else "RED"
+        observed_order.append(last_team)
+
+    assert observed_order == expected_order
+    assert len(session.blu.roster) == 9
+    assert len(session.red.roster) == 9
     assert session.phase == PugPhase.MAP_VOTE
 
 
