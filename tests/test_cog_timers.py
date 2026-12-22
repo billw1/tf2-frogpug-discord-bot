@@ -334,3 +334,51 @@ async def test_sim_driver_does_not_rebuild_view_on_human_turn(monkeypatch) -> No
     dcv1 = DraftClassView(cog, 42, session)
     dcv2 = DraftClassView(cog, 42, session)
     assert dcv1.children[0].custom_id == dcv2.children[0].custom_id == "pug_draft_class:42"
+
+
+async def test_lobby_vc_status_formatting_and_dedup() -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.bot.voice import format_vc_status
+    from tf2_pug_bot.pug.models import Player, PugPhase
+
+    session = PugSession(team_size=9)
+    assert format_vc_status(session) == "Queue: 0/18"
+
+    session.add_player(Player(1, "P1"))
+    assert format_vc_status(session) == "Queue: 1/18"
+
+    session.phase = PugPhase.READY_UP
+    session.ready_ids = {1}
+    assert format_vc_status(session) == "Ready Up: 1/18"
+
+    session.phase = PugPhase.DRAFT_PLAYER_PICK
+    session.draft_picks_made = 3
+    assert format_vc_status(session) == "Drafting (4/16)"
+
+    session.phase = PugPhase.LIVE
+    session.selected_map = "pl_upward_f12"
+    assert format_vc_status(session) == "Live: pl_upward_f12"
+
+    session.phase = PugPhase.CANCELLED
+    assert format_vc_status(session) is None
+
+    # Deduplication: calling _sync_vc_status twice with unchanged status edits VC once
+    lobby_vc = MagicMock(spec=discord.VoiceChannel)
+    lobby_vc.edit = AsyncMock()
+    guild = MagicMock()
+    guild.get_channel.return_value = lobby_vc
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=BotConfig(lobby_voice_channel_id=999),
+        serveme=MagicMock(),
+        rcon=MagicMock(),
+        history=MagicMock(),
+    )
+    session.phase = PugPhase.QUEUE
+    await cog._sync_vc_status(guild, session)
+    await cog._sync_vc_status(guild, session)
+    lobby_vc.edit.assert_awaited_once_with(status="Queue: 1/18")

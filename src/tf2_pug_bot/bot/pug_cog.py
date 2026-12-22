@@ -18,7 +18,12 @@ from tf2_pug_bot.bot.embeds import (
     resolve_class_emojis,
 )
 from tf2_pug_bot.bot.views import build_view_for_phase
-from tf2_pug_bot.bot.voice import move_teams_to_vc, return_players_to_lobby
+from tf2_pug_bot.bot.voice import (
+    format_vc_status,
+    move_teams_to_vc,
+    return_players_to_lobby,
+    set_lobby_vc_status,
+)
 from tf2_pug_bot.config import BotConfig
 from tf2_pug_bot.pug.engine import PugError, PugSession
 from tf2_pug_bot.pug.history import PugHistoryStore
@@ -146,9 +151,22 @@ class PugCog(commands.Cog):
         self.channels: dict[int, ChannelPugState] = {}
         self.active_servers: dict[int, ServerInfo] = {}
         self.match_counters: dict[int, int] = {}
+        self._last_vc_status: dict[int, str | None] = {}
         self.auto_reopen_channels: set[int] = set()
         if config.pug_channel_id is not None:
             self.auto_reopen_channels.add(config.pug_channel_id)
+
+    async def _sync_vc_status(
+        self, guild: discord.Guild | None, session: PugSession | None
+    ) -> None:
+        if guild is None or not self.config.lobby_voice_channel_id:
+            return
+        status = format_vc_status(session) if session is not None else None
+        vc_id = self.config.lobby_voice_channel_id
+        if vc_id in self._last_vc_status and self._last_vc_status[vc_id] == status:
+            return
+        if await set_lobby_vc_status(guild, self.config, status):
+            self._last_vc_status[vc_id] = status
 
     async def cog_unload(self) -> None:
         for state in self.channels.values():
@@ -160,6 +178,10 @@ class PugCog(commands.Cog):
                 except discord.HTTPException:
                     pass
                 state.message = None
+        if self.config.lobby_voice_channel_id:
+            vc = self.bot.get_channel(self.config.lobby_voice_channel_id)
+            if isinstance(vc, discord.VoiceChannel):
+                await set_lobby_vc_status(vc.guild, self.config, None)
         await self.serveme.close()
         await self.logstf.close()
 
@@ -314,6 +336,7 @@ class PugCog(commands.Cog):
         state.view_phase = session.phase
         state.current_view = view
         state.message = await channel.send(embed=embed, view=view)
+        await self._sync_vc_status(channel.guild, session)
         return state
 
     async def _refresh_message(
@@ -368,10 +391,12 @@ class PugCog(commands.Cog):
         if state.message is not None:
             try:
                 await state.message.edit(content=None, embed=embed, view=view)
+                await self._sync_vc_status(channel.guild, state.session)
                 return
             except discord.HTTPException as exc:
                 logger.warning("Failed to edit PUG message, sending new one: %s", exc)
         state.message = await channel.send(embed=embed, view=view)
+        await self._sync_vc_status(channel.guild, state.session)
 
     def _schedule_phase_timer(
         self,
