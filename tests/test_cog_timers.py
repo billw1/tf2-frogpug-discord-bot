@@ -373,7 +373,7 @@ async def test_lobby_vc_status_formatting_and_dedup() -> None:
 
     cog = PugCog(
         bot=MagicMock(),
-        config=BotConfig(lobby_voice_channel_id=999),
+        config=BotConfig(pug_channel_id=55, lobby_voice_channel_id=999),
         serveme=MagicMock(),
         rcon=MagicMock(),
         history=MagicMock(),
@@ -382,3 +382,24 @@ async def test_lobby_vc_status_formatting_and_dedup() -> None:
     await cog._sync_vc_status(guild, session)
     await cog._sync_vc_status(guild, session)
     lobby_vc.edit.assert_awaited_once_with(status="Queue: 1/18")
+
+    # When the last member leaves the Lobby VC, Discord wipes its status -> re-apply it
+    cog.channels[55] = ChannelPugState(session=session)
+    lobby_vc.id = 999
+    lobby_vc.members = []
+    lobby_vc.guild = guild
+    before = MagicMock(channel=lobby_vc)
+    after = MagicMock(channel=None)
+
+    orig_sleep = asyncio.sleep
+
+    async def _no_sleep(_: float) -> None:
+        return None
+
+    asyncio.sleep = _no_sleep  # type: ignore[assignment]
+    try:
+        await cog.on_voice_state_update(MagicMock(), before, after)
+    finally:
+        asyncio.sleep = orig_sleep  # type: ignore[assignment]
+
+    assert lobby_vc.edit.await_count == 2

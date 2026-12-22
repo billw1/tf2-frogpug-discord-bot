@@ -156,17 +156,59 @@ class PugCog(commands.Cog):
         if config.pug_channel_id is not None:
             self.auto_reopen_channels.add(config.pug_channel_id)
 
+    def _active_session_for_guild(self, guild: discord.Guild) -> PugSession | None:
+        if (
+            self.config.pug_channel_id is not None
+            and self.config.pug_channel_id in self.channels
+        ):
+            return self.channels[self.config.pug_channel_id].session
+        for ch_id, state in self.channels.items():
+            if guild.get_channel(ch_id) is not None:
+                return state.session
+        return None
+
     async def _sync_vc_status(
-        self, guild: discord.Guild | None, session: PugSession | None
+        self,
+        guild: discord.Guild | None,
+        session: PugSession | None,
+        *,
+        force: bool = False,
     ) -> None:
         if guild is None or not self.config.lobby_voice_channel_id:
             return
         status = format_vc_status(session) if session is not None else None
         vc_id = self.config.lobby_voice_channel_id
-        if vc_id in self._last_vc_status and self._last_vc_status[vc_id] == status:
+        if (
+            not force
+            and vc_id in self._last_vc_status
+            and self._last_vc_status[vc_id] == status
+        ):
             return
         if await set_lobby_vc_status(guild, self.config, status):
             self._last_vc_status[vc_id] = status
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ) -> None:
+        lobby_id = self.config.lobby_voice_channel_id
+        if not lobby_id or before.channel == after.channel:
+            return
+        if (
+            before.channel is not None
+            and before.channel.id == lobby_id
+            and len(before.channel.members) == 0
+        ):
+            # Discord automatically wipes a VC's status when the last user leaves;
+            # pause briefly so Discord's clear finishes, then re-apply it.
+            await asyncio.sleep(1.0)
+            guild = before.channel.guild
+            session = self._active_session_for_guild(guild)
+            if session is not None:
+                await self._sync_vc_status(guild, session, force=True)
 
     async def cog_unload(self) -> None:
         for state in self.channels.values():
