@@ -26,6 +26,7 @@ class HighlanderPugBot(commands.Bot):
     def __init__(self, config: BotConfig) -> None:
         intents = discord.Intents.default()
         intents.members = True
+        intents.presences = True
         intents.voice_states = True
         super().__init__(command_prefix="!", intents=intents)
         self.config = config

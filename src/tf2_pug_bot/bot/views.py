@@ -33,6 +33,24 @@ class QueueView(discord.ui.View):
         await self.cog.handle_leave(interaction, self.channel_id)
 
 
+class QueueNudgeView(discord.ui.View):
+    def __init__(self, cog: PugCog, channel_id: int) -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.channel_id = channel_id
+        btn = discord.ui.Button(
+            label="Still here",
+            style=discord.ButtonStyle.success,
+            emoji="✅",
+            custom_id=f"pug_still_here:{channel_id}",
+        )
+        btn.callback = self._on_still_here
+        self.add_item(btn)
+
+    async def _on_still_here(self, interaction: discord.Interaction) -> None:
+        await self.cog.handle_still_here(interaction, self.channel_id)
+
+
 class ReadyUpView(discord.ui.View):
     def __init__(self, cog: PugCog, channel_id: int) -> None:
         super().__init__(timeout=None)

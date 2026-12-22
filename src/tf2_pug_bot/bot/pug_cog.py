@@ -17,7 +17,7 @@ from tf2_pug_bot.bot.embeds import (
     build_pug_embed,
     resolve_class_emojis,
 )
-from tf2_pug_bot.bot.views import build_view_for_phase
+from tf2_pug_bot.bot.views import QueueNudgeView, build_view_for_phase
 from tf2_pug_bot.bot.voice import (
     format_vc_status,
     move_teams_to_vc,
@@ -64,7 +64,31 @@ _ACTIVE_EMBED_PREFIXES: tuple[str, ...] = (
 )
 
 
-_PING_PREFIXES: tuple[str, ...] = ("🔔", "👑", "⏱️")
+_PING_PREFIXES: tuple[str, ...] = ("🔔", "👑", "⏱️", "Still in queue?")
+
+
+def is_player_queue_immune(member: discord.Member, config: BotConfig) -> bool:
+    """Return True if a queued member is immune to idle expiry.
+
+    Immune while ANY of the following holds:
+    - Discord status is green Online (not Idle, DND, or Offline/Invisible).
+    - Connected to the configured Lobby voice channel.
+    - Currently playing Team Fortress 2.
+    """
+    if getattr(member, "status", None) == discord.Status.online:
+        return True
+    if (
+        config.lobby_voice_channel_id is not None
+        and member.voice is not None
+        and member.voice.channel is not None
+        and member.voice.channel.id == config.lobby_voice_channel_id
+    ):
+        return True
+    for activity in getattr(member, "activities", ()) or ():
+        name = getattr(activity, "name", None)
+        if isinstance(name, str) and name.strip().lower() == "team fortress 2":
+            return True
+    return False
 
 
 def is_stale_pug_message(msg: discord.Message, bot_user_id: int) -> bool:
@@ -124,6 +148,8 @@ class ChannelPugState:
     reused_server: bool = False
     view_phase: PugPhase | None = None
     current_view: discord.ui.View | None = None
+    queue_last_active: dict[int, float] = field(default_factory=dict)
+    queue_nudge_deadlines: dict[int, int] = field(default_factory=dict)
 
 
 class PugCog(commands.Cog):
@@ -379,6 +405,7 @@ class PugCog(commands.Cog):
         state.current_view = view
         state.message = await channel.send(embed=embed, view=view)
         await self._sync_vc_status(channel.guild, session)
+        self._schedule_queue_expiry(channel, state)
         return state
 
     async def _refresh_message(
@@ -474,6 +501,147 @@ class PugCog(commands.Cog):
 
         state.timer_task = asyncio.create_task(_runner())
 
+    async def _sync_nudge_message(
+        self,
+        channel: discord.TextChannel,
+        state: ChannelPugState,
+        *,
+        newly_nudged: list[int] | None = None,
+    ) -> None:
+        if not state.queue_nudge_deadlines:
+            await self._clear_ping(state)
+            return
+
+        entries = ", ".join(
+            f"<@{uid}> (<t:{deadline}:R>)"
+            for uid, deadline in sorted(
+                state.queue_nudge_deadlines.items(), key=lambda kv: kv[1]
+            )
+        )
+        content = f"Still in queue? {entries}"
+        view = QueueNudgeView(self, channel.id)
+
+        if newly_nudged:
+            await self._clear_ping(state)
+            allowed = discord.AllowedMentions(
+                users=[discord.Object(id=uid) for uid in newly_nudged],
+                roles=False,
+                everyone=False,
+            )
+            try:
+                state.ping_message = await channel.send(
+                    content, view=view, allowed_mentions=allowed
+                )
+            except discord.HTTPException as exc:
+                logger.warning("Failed to send queue nudge message: %s", exc)
+            return
+
+        if state.ping_message is not None:
+            try:
+                await state.ping_message.edit(
+                    content=content,
+                    view=view,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            except discord.HTTPException:
+                pass
+        try:
+            state.ping_message = await channel.send(
+                content,
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException as exc:
+            logger.warning("Failed to update queue nudge message: %s", exc)
+
+    async def _sweep_queue_expiry(
+        self,
+        channel: discord.TextChannel,
+        state: ChannelPugState,
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Check queued players for immunity, nudges, and grace-window expiry."""
+        if (
+            state.session.phase != PugPhase.QUEUE
+            or self.config.queue_expire_timeout <= 0
+        ):
+            return
+
+        ts = time.time() if now is None else now
+        newly_nudged: list[int] = []
+        removed_names: list[str] = []
+        nudge_changed = False
+
+        for uid in list(state.session.players.keys()):
+            if uid < 0:
+                continue
+            member = channel.guild.get_member(uid)
+            if member is not None and is_player_queue_immune(member, self.config):
+                state.queue_last_active[uid] = ts
+                if uid in state.queue_nudge_deadlines:
+                    state.queue_nudge_deadlines.pop(uid, None)
+                    nudge_changed = True
+                continue
+
+            deadline = state.queue_nudge_deadlines.get(uid)
+            if deadline is not None:
+                if ts >= deadline:
+                    player = state.session.players.get(uid)
+                    try:
+                        state.session.remove_player(uid)
+                        if player is not None:
+                            removed_names.append(player.display_name)
+                    except PugError:
+                        pass
+                    state.queue_nudge_deadlines.pop(uid, None)
+                    state.queue_last_active.pop(uid, None)
+                    nudge_changed = True
+                continue
+
+            last_active = state.queue_last_active.setdefault(uid, ts)
+            if ts - last_active >= self.config.queue_expire_timeout:
+                state.queue_nudge_deadlines[uid] = (
+                    int(ts) + self.config.queue_nudge_grace
+                )
+                newly_nudged.append(uid)
+                nudge_changed = True
+
+        if removed_names:
+            await self._refresh_message(
+                channel,
+                state,
+                status_note=f"Expired: {', '.join(removed_names)}",
+            )
+        if nudge_changed:
+            await self._sync_nudge_message(
+                channel, state, newly_nudged=newly_nudged or None
+            )
+
+    def _schedule_queue_expiry(
+        self, channel: discord.TextChannel, state: ChannelPugState
+    ) -> None:
+        """Run periodic queue expiry sweeps while the session is in QUEUE phase."""
+        self._cancel_timer(state)
+        if self.config.queue_expire_timeout <= 0:
+            return
+
+        async def _sweeper() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(30)
+                    async with state.lock:
+                        if state.session.phase != PugPhase.QUEUE:
+                            return
+                        await self._sweep_queue_expiry(channel, state)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception("Queue expiry sweeper error in channel %s", channel.id)
+
+        state.timer_task = asyncio.create_task(_sweeper())
+
     async def _enter_phase(
         self,
         channel: discord.TextChannel,
@@ -485,10 +653,19 @@ class PugCog(commands.Cog):
         session = state.session
         state.captain_override_unlocked = False
         self._cancel_timer(state)
+        state.queue_nudge_deadlines.clear()
 
         ping: str | None = None
 
-        if session.phase == PugPhase.READY_UP:
+        if session.phase == PugPhase.QUEUE:
+            now = time.time()
+            state.queue_last_active = {
+                uid: now for uid in session.players if uid > 0
+            }
+            self._schedule_queue_expiry(channel, state)
+            await self._refresh_message(channel, state, status_note=status_note)
+
+        elif session.phase == PugPhase.READY_UP:
             self._schedule_phase_timer(
                 channel,
                 state,
@@ -1170,6 +1347,7 @@ class PugCog(commands.Cog):
             if new_phase != prev_phase:
                 await self._enter_phase(channel, state)
             else:
+                state.queue_last_active[player.user_id] = time.time()
                 await self._refresh_message(channel, state)
 
     async def handle_leave(
@@ -1188,7 +1366,40 @@ class PugCog(commands.Cog):
                 await interaction.followup.send(str(exc), ephemeral=True)
                 return
 
+            state.queue_last_active.pop(interaction.user.id, None)
+            was_nudged = state.queue_nudge_deadlines.pop(interaction.user.id, None) is not None
             await self._refresh_message(channel, state)
+            if was_nudged:
+                await self._sync_nudge_message(channel, state)
+
+    async def handle_still_here(
+        self, interaction: discord.Interaction, channel_id: int
+    ) -> None:
+        resolved = await self._require_state(interaction, channel_id)
+        if resolved is None:
+            return
+        channel, state = resolved
+        await interaction.response.defer(ephemeral=True)
+
+        async with state.lock:
+            uid = interaction.user.id
+            if state.session.phase != PugPhase.QUEUE or uid not in state.session.players:
+                await interaction.followup.send(
+                    "You are not currently in the queue.", ephemeral=True
+                )
+                return
+
+            state.queue_last_active[uid] = time.time()
+            was_nudged = state.queue_nudge_deadlines.pop(uid, None) is not None
+            if was_nudged:
+                await self._sync_nudge_message(channel, state)
+                await interaction.followup.send(
+                    "✅ Kept your spot in the queue!", ephemeral=True
+                )
+            else:
+                await interaction.followup.send(
+                    "✅ Your queue timer has been refreshed.", ephemeral=True
+                )
 
     async def handle_ready(
         self, interaction: discord.Interaction, channel_id: int

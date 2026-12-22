@@ -32,6 +32,8 @@ draft_order = "alternating"
 maps = ["pl_upward_f12", "koth_product_final"]
 
 [timers]
+queue_expire = 3600
+queue_nudge_grace = 300
 ready_up = 90
 draft_pick = 75
 
@@ -63,6 +65,8 @@ class_emoji_mode = true
     assert cfg.team_size == 3
     assert cfg.draft_order == "alternating"
     assert cfg.map_pool == ("pl_upward_f12", "koth_product_final")
+    assert cfg.queue_expire_timeout == 3600
+    assert cfg.queue_nudge_grace == 300
     assert cfg.ready_up_timeout == 90
     assert cfg.draft_pick_timeout == 75
     assert cfg.tournament_readymode == 1

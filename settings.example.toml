@@ -34,6 +34,9 @@ maps = [
 
 [timers]
 # All durations are in seconds.
+# Set queue_expire = 0 to disable idle/offline queue expiry.
+queue_expire = 5400
+queue_nudge_grace = 600
 ready_up = 180
 mode_vote = 30
 captain_volunteer = 60

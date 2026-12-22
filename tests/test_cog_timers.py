@@ -403,3 +403,121 @@ async def test_lobby_vc_status_formatting_and_dedup() -> None:
         asyncio.sleep = orig_sleep  # type: ignore[assignment]
 
     assert lobby_vc.edit.await_count == 2
+
+
+async def test_queue_expiry_immunity_and_selective_nudge_pings() -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.bot.pug_cog import is_player_queue_immune
+    from tf2_pug_bot.pug.models import Player
+
+    cfg = BotConfig(
+        lobby_voice_channel_id=999,
+        queue_expire_timeout=5400,
+        queue_nudge_grace=600,
+    )
+
+    def _member(
+        status: discord.Status,
+        *,
+        vc_id: int | None = None,
+        activity_name: str | None = None,
+    ):
+        m = MagicMock(spec=discord.Member)
+        m.status = status
+        if vc_id is not None:
+            m.voice = MagicMock(channel=MagicMock(id=vc_id))
+        else:
+            m.voice = None
+        if activity_name is not None:
+            act = MagicMock()
+            act.name = activity_name
+            m.activities = [act]
+        else:
+            m.activities = []
+        return m
+
+    # Immune: Online, Lobby VC, or playing Team Fortress 2
+    assert is_player_queue_immune(_member(discord.Status.online), cfg) is True
+    assert is_player_queue_immune(_member(discord.Status.idle, vc_id=999), cfg) is True
+    assert (
+        is_player_queue_immune(
+            _member(discord.Status.offline, activity_name="Team Fortress 2"), cfg
+        )
+        is True
+    )
+    # Not immune: Idle, DND, or Offline (when not in Lobby VC / not playing TF2)
+    assert is_player_queue_immune(_member(discord.Status.idle), cfg) is False
+    assert is_player_queue_immune(_member(discord.Status.dnd), cfg) is False
+    assert is_player_queue_immune(_member(discord.Status.offline), cfg) is False
+
+    # End-to-end sweep: Alice & Bob idle; Charlie online
+    members = {
+        1: _member(discord.Status.idle),
+        2: _member(discord.Status.dnd),
+        3: _member(discord.Status.online),
+    }
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 77
+    channel.guild = MagicMock()
+    channel.guild.get_member.side_effect = lambda uid: members.get(uid)
+    channel.guild.get_channel.return_value = None
+
+    sent_pings: list[tuple[str, discord.AllowedMentions]] = []
+
+    async def _fake_send(content: str = "", **kwargs):
+        msg = MagicMock()
+        msg.delete = AsyncMock()
+        msg.edit = AsyncMock()
+        if "allowed_mentions" in kwargs:
+            sent_pings.append((content, kwargs["allowed_mentions"]))
+        return msg
+
+    channel.send = AsyncMock(side_effect=_fake_send)
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(),
+        rcon=MagicMock(),
+        history=MagicMock(),
+    )
+    session = PugSession(team_size=9)
+    session.add_player(Player(1, "Alice"))
+    session.add_player(Player(2, "Bob"))
+    session.add_player(Player(3, "Charlie"))
+    state = ChannelPugState(
+        session=session,
+        message=MagicMock(edit=AsyncMock()),
+        queue_last_active={1: 1000.0, 2: 1200.0, 3: 1000.0},
+    )
+
+    # At t=6400 (5400s after Alice joined): Alice is nudged, Bob & Charlie are not
+    await cog._sweep_queue_expiry(channel, state, now=6400.0)
+    assert set(state.queue_nudge_deadlines.keys()) == {1}
+    assert len(sent_pings) == 1
+    assert [u.id for u in sent_pings[0][1].users] == [1]
+
+    # At t=6600 (5400s after Bob joined): Bob enters nudge too.
+    # Message includes BOTH <@1> and <@2>, but allowed_mentions ONLY pings Bob (2)!
+    await cog._sweep_queue_expiry(channel, state, now=6600.0)
+    assert set(state.queue_nudge_deadlines.keys()) == {1, 2}
+    assert len(sent_pings) == 2
+    assert "<@1>" in sent_pings[1][0] and "<@2>" in sent_pings[1][0]
+    assert [u.id for u in sent_pings[1][1].users] == [2]
+
+    # Alice launches TF2 -> auto-confirmed on next sweep without dropping her
+    members[1] = _member(discord.Status.idle, activity_name="Team Fortress 2")
+    await cog._sweep_queue_expiry(channel, state, now=6700.0)
+    assert 1 not in state.queue_nudge_deadlines
+    assert 1 in session.players
+
+    # Bob ignores nudge past grace deadline (6600 + 600 = 7200) -> removed from queue!
+    await cog._sweep_queue_expiry(channel, state, now=7205.0)
+    assert 2 not in session.players
+    assert 1 in session.players
+    assert 3 in session.players
+    assert state.queue_nudge_deadlines == {}
+    assert state.ping_message is None

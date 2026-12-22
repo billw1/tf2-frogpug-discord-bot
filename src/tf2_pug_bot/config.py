@@ -125,6 +125,8 @@ class BotConfig:
 
     team_size: int = 9
     draft_order: str = "snake"
+    queue_expire_timeout: int = 5400
+    queue_nudge_grace: int = 600
     ready_up_timeout: int = 180
     mode_vote_timeout: int = 30
     captain_volunteer_timeout: int = 60
@@ -247,6 +249,12 @@ class BotConfig:
             draft_order=_pick_str(
                 toml_data, "pug", "draft_order", "DRAFT_ORDER", "snake"
             ).lower(),
+            queue_expire_timeout=_pick_int(
+                toml_data, "timers", "queue_expire", "QUEUE_EXPIRE_TIMEOUT", 5400
+            ),
+            queue_nudge_grace=_pick_int(
+                toml_data, "timers", "queue_nudge_grace", "QUEUE_NUDGE_GRACE", 600
+            ),
             ready_up_timeout=_pick_int(
                 toml_data, "timers", "ready_up", "READY_UP_TIMEOUT", 180
             ),
