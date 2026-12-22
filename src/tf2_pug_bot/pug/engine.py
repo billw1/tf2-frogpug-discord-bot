@@ -665,6 +665,18 @@ class PugSession:
 
         return "player pool"
 
+    def sync_player(self, updated: Player) -> bool:
+        """Refresh a participant's metadata/roles in-place. Returns True if changed."""
+        existing = self.players.get(updated.user_id)
+        if existing is None or existing == updated:
+            return False
+        self.players[updated.user_id] = updated
+        for team in (self.blu, self.red):
+            cls = team.class_of(updated.user_id)
+            if cls is not None:
+                team.roster[cls] = updated
+        return True
+
     def force_assign_class(self, user_id: int, tf2_class: TF2Class) -> str:
         """Host/mod escape hatch to swap or reassign a drafted player's class."""
         for team in (self.blu, self.red):

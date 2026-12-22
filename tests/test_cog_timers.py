@@ -595,3 +595,64 @@ async def test_live_discord_event_threshold_lifecycle_and_cleanup() -> None:
     assert cleaned == 1
     bot_ev.end.assert_awaited_once()
     human_ev.end.assert_not_awaited()
+
+
+async def test_live_role_sync_on_member_update_updates_queued_player() -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, TF2Class
+
+    def _role(name: str):
+        r = MagicMock()
+        r.name = name
+        return r
+
+    def _member(uid: int, display_name: str, role_names: list[str], guild):
+        m = MagicMock(spec=discord.Member)
+        m.id = uid
+        m.display_name = display_name
+        m.roles = [_role(n) for n in role_names]
+        m.guild = guild
+        return m
+
+    guild = MagicMock(spec=discord.Guild)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 88
+    channel.name = "pugbot"
+    channel.guild = guild
+    guild.get_channel.return_value = channel
+    guild.emojis = []
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=BotConfig(),
+        serveme=MagicMock(),
+        rcon=MagicMock(),
+        history=MagicMock(),
+    )
+    session = PugSession(team_size=9)
+    session.add_player(
+        Player(10, "FrogPlayer", is_tadpole=True, is_experienced=True)
+    )
+    msg = MagicMock()
+    msg.edit = AsyncMock()
+    state = ChannelPugState(session=session, message=msg)
+    cog.channels[88] = state
+
+    # Admin removes Tadpole role and adds ⛔scout while player is in queue
+    before = _member(10, "FrogPlayer", ["Tadpole", "Experienced"], guild)
+    after = _member(10, "FrogPlayer", ["Experienced", "⛔scout"], guild)
+
+    await cog.on_member_update(before, after)
+
+    synced = session.players[10]
+    assert synced.is_tadpole is False
+    assert synced.is_experienced is True
+    assert synced.banned_classes == frozenset({TF2Class.SCOUT})
+    msg.edit.assert_awaited_once()
+
+    # Non-role/non-name updates (e.g. status only) are ignored without editing message
+    await cog.on_member_update(after, after)
+    assert msg.edit.await_count == 1

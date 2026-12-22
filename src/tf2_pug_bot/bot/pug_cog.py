@@ -238,6 +238,44 @@ class PugCog(commands.Cog):
             if session is not None:
                 await self._sync_vc_status(guild, session, force=True)
 
+    def _refresh_session_roles(
+        self, guild: discord.Guild, session: PugSession
+    ) -> bool:
+        """Re-read Discord roles & display names for all real participants in `session`."""
+        changed = False
+        for uid in list(session.players.keys()):
+            if uid < 0:
+                continue
+            member = guild.get_member(uid)
+            if member is not None:
+                if session.sync_player(member_to_player(member, self.config)):
+                    changed = True
+        return changed
+
+    @commands.Cog.listener()
+    async def on_member_update(
+        self, before: discord.Member, after: discord.Member
+    ) -> None:
+        if before.roles == after.roles and before.display_name == after.display_name:
+            return
+        updated = member_to_player(after, self.config)
+        for channel_id, state in list(self.channels.items()):
+            if after.id not in state.session.players:
+                continue
+            if state.session.phase in (PugPhase.LIVE, PugPhase.CANCELLED):
+                continue
+            channel = after.guild.get_channel(channel_id)
+            if not isinstance(channel, discord.TextChannel):
+                continue
+            async with state.lock:
+                if not state.session.sync_player(updated):
+                    continue
+                keep_view = state.session.phase not in (
+                    PugPhase.DRAFT_PLAYER_PICK,
+                    PugPhase.DRAFT_CLASS_PICK,
+                )
+                await self._refresh_message(channel, state, keep_view=keep_view)
+
     async def cog_unload(self) -> None:
         for state in self.channels.values():
             self._cancel_tasks(state)
@@ -662,6 +700,13 @@ class PugCog(commands.Cog):
         state.captain_override_unlocked = False
         self._cancel_timer(state)
         state.queue_nudge_deadlines.clear()
+
+        if session.phase in (
+            PugPhase.READY_UP,
+            PugPhase.CAPTAIN_VOLUNTEER,
+            PugPhase.CAPTAIN_CLASS_PICK,
+        ):
+            self._refresh_session_roles(channel.guild, session)
 
         ping: str | None = None
 
