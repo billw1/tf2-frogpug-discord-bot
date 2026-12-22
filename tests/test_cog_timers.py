@@ -274,3 +274,63 @@ def test_draft_order_bar_visualization() -> None:
         "Pick 4/16",
         "✓✓✓ │ **[🔴]**🔵🔵🔴 🔴🔵🔵🔴 🔴🔵🔵🔴 🔵",
     )
+
+
+async def test_sim_driver_does_not_rebuild_view_on_human_turn(monkeypatch) -> None:
+    from tf2_pug_bot.bot.views import DraftClassView, DraftPlayerView
+    from tf2_pug_bot.pug.models import Player, PugMode, PugPhase, TF2Class
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=BotConfig(dev_mode=True),
+        serveme=MagicMock(),
+        rcon=MagicMock(),
+        history=MagicMock(),
+    )
+
+    session = PugSession(team_size=2)
+    session.mode = PugMode.RESTRICTED
+    session.phase = PugPhase.DRAFT_PLAYER_PICK
+    session.players = {
+        1: Player(1, "HumanCap"),
+        -1: Player(-1, "SimCap"),
+        -2: Player(-2, "SimTadpole", is_tadpole=True),
+        -3: Player(-3, "SimOther"),
+    }
+    session.blu.captain_id = 1
+    session.red.captain_id = -1
+    session.blu.roster[TF2Class.SCOUT] = session.players[1]
+    session.red.roster[TF2Class.SCOUT] = session.players[-1]
+    session.unpicked_ids = [-2, -3]
+    session.active_team_name = "BLU"
+
+    state = ChannelPugState(session=session)
+    channel = MagicMock()
+    channel.id = 42
+
+    refresh_called = False
+
+    async def _fake_refresh(*args, **kwargs) -> None:
+        nonlocal refresh_called
+        refresh_called = True
+
+    async def _fast_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(cog, "_refresh_message", _fake_refresh)
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    # Human's turn -> _drive_sim_players must NOT call _refresh_message (which would
+    # replace the open dropdown while the human is choosing a Tadpole)
+    await cog._drive_sim_players(channel, state)
+    assert refresh_called is False
+
+    # Draft select menus also use deterministic custom_ids
+    dpv1 = DraftPlayerView(cog, 42, session)
+    dpv2 = DraftPlayerView(cog, 42, session)
+    assert dpv1.children[0].custom_id == dpv2.children[0].custom_id == "pug_draft_player:42"
+
+    session.pending_player_id = -2
+    dcv1 = DraftClassView(cog, 42, session)
+    dcv2 = DraftClassView(cog, 42, session)
+    assert dcv1.children[0].custom_id == dcv2.children[0].custom_id == "pug_draft_class:42"

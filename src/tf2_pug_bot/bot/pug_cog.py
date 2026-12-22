@@ -796,11 +796,15 @@ class PugCog(commands.Cog):
                     return
 
                 prev_phase = session.phase
+                prev_pending = session.pending_player_id
+                prev_picks = session.draft_picks_made
+                acted = False
 
                 if session.phase == PugPhase.READY_UP:
                     for uid in sim_ids:
                         if uid not in session.ready_ids and session.phase == PugPhase.READY_UP:
                             session.mark_ready(uid)
+                            acted = True
 
                 elif session.phase == PugPhase.MODE_VOTE:
                     # Cast all sim votes alternating R/U (ceil(M/2) R, floor(M/2) U):
@@ -809,6 +813,7 @@ class PugCog(commands.Cog):
                         if uid not in session.mode_votes and session.phase == PugPhase.MODE_VOTE:
                             vote = PugMode.RESTRICTED if idx % 2 == 0 else PugMode.UNRESTRICTED
                             session.cast_mode_vote(uid, vote)
+                            acted = True
 
                 elif session.phase == PugPhase.CAPTAIN_VOLUNTEER:
                     # One non-Tadpole sim player volunteers, leaving the second slot open for you
@@ -819,6 +824,7 @@ class PugCog(commands.Cog):
                         uid < 0 for uid in session.captain_volunteers
                     ):
                         session.volunteer_captain(eligible_sim[0])
+                        acted = True
 
                 elif session.phase == PugPhase.CAPTAIN_CLASS_PICK:
                     for team in (session.blu, session.red):
@@ -833,6 +839,7 @@ class PugCog(commands.Cog):
                                 session.players[cap_id], team, is_captain_pick=True
                             )
                             session.pick_captain_class(cap_id, random.choice(allowed))
+                            acted = True
 
                 elif session.phase == PugPhase.DRAFT_PLAYER_PICK:
                     cap_id = session.active_team.captain_id
@@ -840,6 +847,7 @@ class PugCog(commands.Cog):
                         _, eligible = session.eligible_draft_players()
                         if eligible:
                             session.draft_player(cap_id, eligible[0].user_id)
+                            acted = True
 
                 elif session.phase == PugPhase.DRAFT_CLASS_PICK:
                     pending = session.pending_player_id
@@ -851,6 +859,7 @@ class PugCog(commands.Cog):
                             is_captain_pick=False,
                         )
                         session.pick_drafted_class(pending, random.choice(allowed))
+                        acted = True
                     elif (
                         pending is not None
                         and state.captain_override_unlocked
@@ -867,6 +876,7 @@ class PugCog(commands.Cog):
                             random.choice(allowed),
                             allow_captain_override=True,
                         )
+                        acted = True
 
                 elif session.phase == PugPhase.MAP_VOTE:
                     # Spread sim votes across up to 4 maps so none hits majority before you vote
@@ -874,8 +884,16 @@ class PugCog(commands.Cog):
                     for idx, uid in enumerate(sim_ids):
                         if uid not in session.map_votes and session.phase == PugPhase.MAP_VOTE:
                             session.cast_map_vote(uid, session.map_pool[idx % spread])
+                            acted = True
 
-                if session.phase != prev_phase:
+                if not acted:
+                    return
+
+                if (
+                    session.phase != prev_phase
+                    or session.pending_player_id != prev_pending
+                    or session.draft_picks_made != prev_picks
+                ):
                     await self._enter_phase(channel, state)
                 else:
                     await self._refresh_message(channel, state)

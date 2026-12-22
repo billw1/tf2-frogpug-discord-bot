@@ -179,6 +179,7 @@ class _DraftPlayerSelect(discord.ui.Select):
             min_values=1,
             max_values=1,
             options=options,
+            custom_id=f"pug_draft_player:{channel_id}",
         )
         self.cog = cog
         self.channel_id = channel_id
@@ -221,6 +222,7 @@ class _DraftClassSelect(discord.ui.Select):
             min_values=1,
             max_values=1,
             options=options,
+            custom_id=f"pug_draft_class:{channel_id}",
         )
         self.cog = cog
         self.channel_id = channel_id
