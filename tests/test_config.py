@@ -20,6 +20,7 @@ def test_load_split_env_and_settings_toml(tmp_path: Path, monkeypatch) -> None:
 [discord]
 pug_channel_id = 111222333
 lobby_voice_channel_id = 0
+live_event_min_players = 8
 
 [roles]
 tadpole = "Newbie"
@@ -59,6 +60,7 @@ class_emoji_mode = true
     assert cfg.serveme_api_key == "secret_serveme_key"
     assert cfg.pug_channel_id == 111222333
     assert cfg.lobby_voice_channel_id is None
+    assert cfg.live_event_min_players == 8
     assert cfg.tadpole_role_name == "Newbie"
     assert cfg.experienced_role_name == "Vet"
     assert cfg.class_ban_role_prefix == "🚫"

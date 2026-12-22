@@ -9,6 +9,8 @@ blu_voice_channel_id = 0
 red_voice_channel_id = 0
 # false = players click the ephemeral Connect button instead of receiving DMs
 dm_connect = false
+# Start a live Discord Scheduled Event once at least this many players are in queue (0 = disabled)
+live_event_min_players = 6
 
 [roles]
 tadpole = "Tadpole"

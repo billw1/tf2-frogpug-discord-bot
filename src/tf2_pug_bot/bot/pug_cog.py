@@ -17,6 +17,7 @@ from tf2_pug_bot.bot.embeds import (
     build_pug_embed,
     resolve_class_emojis,
 )
+from tf2_pug_bot.bot.events import LiveEventManager
 from tf2_pug_bot.bot.views import QueueNudgeView, build_view_for_phase
 from tf2_pug_bot.bot.voice import (
     format_vc_status,
@@ -178,6 +179,7 @@ class PugCog(commands.Cog):
         self.active_servers: dict[int, ServerInfo] = {}
         self.match_counters: dict[int, int] = {}
         self._last_vc_status: dict[int, str | None] = {}
+        self.live_events = LiveEventManager(config)
         self.auto_reopen_channels: set[int] = set()
         if config.pug_channel_id is not None:
             self.auto_reopen_channels.add(config.pug_channel_id)
@@ -250,6 +252,7 @@ class PugCog(commands.Cog):
             vc = self.bot.get_channel(self.config.lobby_voice_channel_id)
             if isinstance(vc, discord.VoiceChannel):
                 await set_lobby_vc_status(vc.guild, self.config, None)
+        await self.live_events.end_all()
         await self.serveme.close()
         await self.logstf.close()
 
@@ -282,6 +285,8 @@ class PugCog(commands.Cog):
         channel = self.bot.get_channel(self.config.pug_channel_id)
         if isinstance(channel, discord.TextChannel):
             await self._cleanup_stale_messages(channel)
+            if self.bot.user is not None:
+                await self.live_events.cleanup_stale(channel.guild, self.bot.user.id)
             logger.info("Opening self-starting PUG queue in #%s", channel.name)
             await self.open_new_queue(channel)
 
@@ -405,6 +410,7 @@ class PugCog(commands.Cog):
         state.current_view = view
         state.message = await channel.send(embed=embed, view=view)
         await self._sync_vc_status(channel.guild, session)
+        await self.live_events.sync(channel.guild, channel.name, session)
         self._schedule_queue_expiry(channel, state)
         return state
 
@@ -461,11 +467,13 @@ class PugCog(commands.Cog):
             try:
                 await state.message.edit(content=None, embed=embed, view=view)
                 await self._sync_vc_status(channel.guild, state.session)
+                await self.live_events.sync(channel.guild, channel.name, state.session)
                 return
             except discord.HTTPException as exc:
                 logger.warning("Failed to edit PUG message, sending new one: %s", exc)
         state.message = await channel.send(embed=embed, view=view)
         await self._sync_vc_status(channel.guild, state.session)
+        await self.live_events.sync(channel.guild, channel.name, state.session)
 
     def _schedule_phase_timer(
         self,

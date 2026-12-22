@@ -117,6 +117,7 @@ class BotConfig:
     blu_voice_channel_id: int | None = None
     red_voice_channel_id: int | None = None
     dm_connect: bool = False
+    live_event_min_players: int = 6
 
     tadpole_role_name: str = "Tadpole"
     experienced_role_name: str = "Experienced"
@@ -232,6 +233,13 @@ class BotConfig:
             ),
             dm_connect=_pick_bool(
                 toml_data, "discord", "dm_connect", "DM_CONNECT", False
+            ),
+            live_event_min_players=_pick_int(
+                toml_data,
+                "discord",
+                "live_event_min_players",
+                "LIVE_EVENT_MIN_PLAYERS",
+                6,
             ),
             tadpole_role_name=_pick_str(
                 toml_data, "roles", "tadpole", "TADPOLE_ROLE_NAME", "Tadpole"

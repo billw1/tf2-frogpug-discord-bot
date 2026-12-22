@@ -1,0 +1,173 @@
+"""Auto-managed Discord Live Scheduled Events for PUG queue discovery."""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta, timezone
+
+import discord
+
+from tf2_pug_bot.config import BotConfig
+from tf2_pug_bot.pug.engine import PugSession
+from tf2_pug_bot.pug.models import PugPhase
+
+logger = logging.getLogger(__name__)
+
+_EVENT_TITLE_PREFIX = "Highlander PUG"
+
+
+def format_live_event_title(
+    session: PugSession, min_players: int
+) -> str | None:
+    """Return the Live Scheduled Event title, or None if no event should be active."""
+    if min_players <= 0:
+        return None
+    if session.phase == PugPhase.CANCELLED:
+        return None
+    if len(session.players) < min_players:
+        return None
+
+    phase = session.phase
+    if phase == PugPhase.QUEUE:
+        return f"{_EVENT_TITLE_PREFIX} ({len(session.players)}/{session.max_players})"
+    if phase == PugPhase.READY_UP:
+        return (
+            f"{_EVENT_TITLE_PREFIX} — Ready Up "
+            f"({len(session.ready_ids)}/{session.max_players})"
+        )
+    if phase in (
+        PugPhase.MODE_VOTE,
+        PugPhase.CAPTAIN_VOLUNTEER,
+        PugPhase.CAPTAIN_CLASS_PICK,
+    ):
+        return f"{_EVENT_TITLE_PREFIX} — Starting"
+    if phase in (PugPhase.DRAFT_PLAYER_PICK, PugPhase.DRAFT_CLASS_PICK):
+        total = len(session.draft_pick_schedule())
+        if total > 0:
+            pick = min(session.draft_picks_made + 1, total)
+            return f"{_EVENT_TITLE_PREFIX} — Drafting ({pick}/{total})"
+        return f"{_EVENT_TITLE_PREFIX} — Drafting"
+    if phase == PugPhase.MAP_VOTE:
+        return f"{_EVENT_TITLE_PREFIX} — Map Vote"
+    if phase == PugPhase.BOOKING:
+        return f"{_EVENT_TITLE_PREFIX} — Starting Server"
+    if phase == PugPhase.LIVE:
+        if session.selected_map:
+            return f"{_EVENT_TITLE_PREFIX} — Live: {session.selected_map}"[:100]
+        return f"{_EVENT_TITLE_PREFIX} — Live"
+    return None
+
+
+class LiveEventManager:
+    """Creates, updates, and ends a live external ScheduledEvent per guild."""
+
+    def __init__(self, config: BotConfig) -> None:
+        self.config = config
+        self._events: dict[int, discord.ScheduledEvent] = {}
+        self._titles: dict[int, str] = {}
+
+    async def sync(
+        self,
+        guild: discord.Guild | None,
+        channel_name: str,
+        session: PugSession | None,
+    ) -> None:
+        """Ensure the guild's live event matches `session` (or is ended when below threshold)."""
+        if guild is None or self.config.live_event_min_players <= 0:
+            return
+
+        title = (
+            format_live_event_title(session, self.config.live_event_min_players)
+            if session is not None
+            else None
+        )
+        existing = self._events.get(guild.id)
+
+        if title is None:
+            if existing is not None:
+                await self._end_event(guild.id, existing)
+            return
+
+        if existing is not None:
+            if self._titles.get(guild.id) == title:
+                return
+            try:
+                updated = await existing.edit(name=title)
+                self._events[guild.id] = updated or existing
+                self._titles[guild.id] = title
+                return
+            except discord.NotFound:
+                self._events.pop(guild.id, None)
+                self._titles.pop(guild.id, None)
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                logger.warning("Failed to update live Discord event: %s", exc)
+                return
+
+        start_time = datetime.now(timezone.utc) + timedelta(seconds=15)
+        end_time = start_time + timedelta(hours=4)
+        location = f"#{channel_name}"[:100]
+        try:
+            event = await guild.create_scheduled_event(
+                name=title,
+                description="TF2 Highlander PUG in progress — join in #" + channel_name,
+                start_time=start_time,
+                end_time=end_time,
+                entity_type=discord.EntityType.external,
+                privacy_level=discord.PrivacyLevel.guild_only,
+                location=location,
+            )
+            started = await event.start()
+            self._events[guild.id] = started or event
+            self._titles[guild.id] = title
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            logger.warning("Failed to start live Discord event: %s", exc)
+
+    async def cleanup_stale(
+        self, guild: discord.Guild | None, bot_user_id: int | None
+    ) -> int:
+        """End any leftover bot-created Highlander PUG events after a restart."""
+        if guild is None or bot_user_id is None:
+            return 0
+        cleaned = 0
+        try:
+            events = await guild.fetch_scheduled_events()
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            logger.debug("Could not fetch scheduled events in %s: %s", guild.name, exc)
+            return 0
+
+        for ev in events:
+            if ev.creator_id != bot_user_id:
+                continue
+            if not (ev.name or "").startswith(_EVENT_TITLE_PREFIX):
+                continue
+            try:
+                if ev.status == discord.EventStatus.active:
+                    await ev.end()
+                else:
+                    await ev.delete()
+                cleaned += 1
+            except discord.HTTPException:
+                pass
+        if cleaned:
+            logger.info("Cleaned up %d stale live Discord event(s)", cleaned)
+        return cleaned
+
+    async def end_all(self) -> None:
+        """End all live events currently managed by this bot (called on shutdown)."""
+        for guild_id, event in list(self._events.items()):
+            await self._end_event(guild_id, event)
+
+    async def _end_event(
+        self, guild_id: int, event: discord.ScheduledEvent
+    ) -> None:
+        self._events.pop(guild_id, None)
+        self._titles.pop(guild_id, None)
+        try:
+            if event.status == discord.EventStatus.active:
+                await event.end()
+            else:
+                await event.delete()
+        except discord.NotFound:
+            pass
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            logger.warning("Failed to end live Discord event: %s", exc)

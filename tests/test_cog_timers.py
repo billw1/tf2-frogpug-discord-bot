@@ -521,3 +521,77 @@ async def test_queue_expiry_immunity_and_selective_nudge_pings() -> None:
     assert 3 in session.players
     assert state.queue_nudge_deadlines == {}
     assert state.ping_message is None
+
+
+async def test_live_discord_event_threshold_lifecycle_and_cleanup() -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.bot.events import LiveEventManager, format_live_event_title
+    from tf2_pug_bot.pug.models import Player, PugPhase
+
+    session = PugSession(team_size=9)
+    for uid in range(1, 6):
+        session.add_player(Player(uid, f"P{uid}"))
+
+    # Below threshold (5 < 6) -> no event
+    assert format_live_event_title(session, min_players=6) is None
+
+    # Hits threshold (6 >= 6) -> active event title
+    session.add_player(Player(6, "P6"))
+    assert format_live_event_title(session, min_players=6) == "Highlander PUG (6/18)"
+
+    # Active event lifecycle via LiveEventManager
+    mgr = LiveEventManager(BotConfig(live_event_min_players=6))
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = 100
+    guild.name = "FrogPUGs"
+
+    created_event = MagicMock(spec=discord.ScheduledEvent)
+    created_event.status = discord.EventStatus.scheduled
+    started_event = MagicMock(spec=discord.ScheduledEvent)
+    started_event.status = discord.EventStatus.active
+    started_event.edit = AsyncMock(return_value=started_event)
+    started_event.end = AsyncMock()
+    created_event.start = AsyncMock(return_value=started_event)
+    guild.create_scheduled_event = AsyncMock(return_value=created_event)
+
+    # 6 players -> creates & starts event
+    await mgr.sync(guild, "pugbot", session)
+    guild.create_scheduled_event.assert_awaited_once()
+    created_event.start.assert_awaited_once()
+
+    # Unchanged title -> deduped (no edit)
+    await mgr.sync(guild, "pugbot", session)
+    started_event.edit.assert_not_awaited()
+
+    # 7th player joins -> updates event title
+    session.add_player(Player(7, "P7"))
+    await mgr.sync(guild, "pugbot", session)
+    started_event.edit.assert_awaited_once_with(name="Highlander PUG (7/18)")
+
+    # Drops back below threshold (5 players) -> ends event
+    session.remove_player(7)
+    session.remove_player(6)
+    await mgr.sync(guild, "pugbot", session)
+    started_event.end.assert_awaited_once()
+
+    # Cleanup stale events on restart ignores human events, ends bot events
+    bot_ev = MagicMock(spec=discord.ScheduledEvent)
+    bot_ev.creator_id = 777
+    bot_ev.name = "Highlander PUG (10/18)"
+    bot_ev.status = discord.EventStatus.active
+    bot_ev.end = AsyncMock()
+
+    human_ev = MagicMock(spec=discord.ScheduledEvent)
+    human_ev.creator_id = 123
+    human_ev.name = "Tournament Finals"
+    human_ev.status = discord.EventStatus.active
+    human_ev.end = AsyncMock()
+
+    guild.fetch_scheduled_events = AsyncMock(return_value=[bot_ev, human_ev])
+    cleaned = await mgr.cleanup_stale(guild, bot_user_id=777)
+    assert cleaned == 1
+    bot_ev.end.assert_awaited_once()
+    human_ev.end.assert_not_awaited()
