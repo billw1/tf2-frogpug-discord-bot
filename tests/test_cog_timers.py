@@ -744,3 +744,162 @@ async def test_draft_overlap_selective_pings_and_view_layout() -> None:
     assert len(sent) == 3
     assert "<@3>" in sent[2][0] and "<@4>" in sent[2][0]
     assert [u.id for u in sent[2][1].users] == [4]
+
+
+async def test_queue_nudge_cleanup_retries_failed_delete_and_prunes_stale_entries() -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player
+
+    cfg = BotConfig(queue_expire_timeout=5400, queue_nudge_grace=600)
+    idle_member = MagicMock(spec=discord.Member)
+    idle_member.status = discord.Status.idle
+    idle_member.voice = None
+    idle_member.activities = []
+
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 78
+    channel.guild = MagicMock()
+    channel.guild.get_member.return_value = idle_member
+    channel.guild.get_channel.return_value = None
+
+    ping_msg = MagicMock(spec=discord.Message)
+    ping_msg.id = 555
+    delete_attempts = 0
+
+    async def _flaky_delete() -> None:
+        nonlocal delete_attempts
+        delete_attempts += 1
+        if delete_attempts == 1:
+            raise RuntimeError("transient Discord 503")
+
+    ping_msg.delete = AsyncMock(side_effect=_flaky_delete)
+    channel.send = AsyncMock(return_value=ping_msg)
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(),
+        rcon=MagicMock(),
+        history=MagicMock(),
+    )
+    session = PugSession(team_size=9)
+    session.add_player(Player(1, "Alice"))
+    embed_msg = MagicMock(edit=AsyncMock())
+    state = ChannelPugState(
+        session=session,
+        message=embed_msg,
+        queue_last_active={1: 1000.0},
+    )
+
+    # 1. Alice gets nudged
+    await cog._sweep_queue_expiry(channel, state, now=6400.0)
+    assert state.ping_message is ping_msg
+    assert 1 in state.queue_nudge_deadlines
+
+    # 2. Alice expires, but ping_msg.delete() transiently fails on attempt 1
+    await cog._sweep_queue_expiry(channel, state, now=7005.0)
+    assert 1 not in session.players
+    assert state.queue_nudge_deadlines == {}
+    assert state.ping_message is None
+    assert state.stale_ping_messages == [ping_msg]
+    assert delete_attempts == 1
+
+    # 3. Next sweep retries deleting the stale ping message and clears it
+    await cog._sweep_queue_expiry(channel, state, now=7035.0)
+    assert delete_attempts == 2
+    assert state.stale_ping_messages == []
+
+    # 4. Stale queue_nudge_deadlines entry for a player no longer in session is pruned & ping deleted
+    stale_msg = MagicMock(spec=discord.Message)
+    stale_msg.id = 777
+    stale_msg.delete = AsyncMock()
+    state.ping_message = stale_msg
+    state.queue_nudge_deadlines[99] = 7000
+    await cog._sweep_queue_expiry(channel, state, now=7065.0)
+    assert state.queue_nudge_deadlines == {}
+    assert state.ping_message is None
+    stale_msg.delete.assert_awaited_once()
+
+
+async def test_queue_expiry_sweeper_survives_transient_error_and_retries_embed_refresh(
+    monkeypatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player
+
+    cfg = BotConfig(queue_expire_timeout=5400, queue_nudge_grace=600)
+    idle_member = MagicMock(spec=discord.Member)
+    idle_member.status = discord.Status.idle
+    idle_member.voice = None
+    idle_member.activities = []
+
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 79
+    channel.guild = MagicMock()
+    channel.guild.get_member.return_value = idle_member
+    channel.guild.get_channel.return_value = None
+
+    ping_msg = MagicMock(spec=discord.Message)
+    ping_msg.id = 888
+    ping_msg.delete = AsyncMock()
+
+    embed_msg = MagicMock()
+    edit_attempts = 0
+
+    async def _flaky_edit(**kwargs) -> None:
+        nonlocal edit_attempts
+        edit_attempts += 1
+        if edit_attempts == 1:
+            raise RuntimeError("transient connection reset")
+
+    embed_msg.edit = AsyncMock(side_effect=_flaky_edit)
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(),
+        rcon=MagicMock(),
+        history=MagicMock(),
+    )
+    session = PugSession(team_size=9)
+    session.add_player(Player(1, "Alice"))
+    state = ChannelPugState(
+        session=session,
+        message=embed_msg,
+        ping_message=ping_msg,
+        queue_last_active={1: 1000.0},
+        queue_nudge_deadlines={1: 7000},
+    )
+
+    ticks = 0
+
+    async def _two_ticks(_: float) -> None:
+        nonlocal ticks
+        ticks += 1
+        if ticks > 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "sleep", _two_ticks)
+    monkeypatch.setattr("tf2_pug_bot.bot.pug_cog.time.time", lambda: 7005.0)
+
+    cog._schedule_queue_expiry(channel, state)
+    assert state.timer_task is not None
+    await state.timer_task
+
+    # Tick 1: Alice removed, ping deleted despite embed edit error, sweeper stayed alive!
+    # Tick 2: Embed refresh retried and succeeded with Expired note!
+    assert 1 not in session.players
+    assert state.ping_message is None
+    assert state.stale_ping_messages == []
+    ping_msg.delete.assert_awaited_once()
+    assert edit_attempts == 2
+    assert state.pending_expired_names == []
+    second_embed = embed_msg.edit.await_args_list[1].kwargs["embed"]
+    assert "Expired: Alice" in (second_embed.footer.text or "")
+

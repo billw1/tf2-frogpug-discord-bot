@@ -98,7 +98,11 @@ def is_stale_pug_message(msg: discord.Message, bot_user_id: int) -> bool:
         return False
     if not msg.embeds:
         content = msg.content or ""
-        return content.startswith(_PING_PREFIXES) or "**your turn**" in content
+        return (
+            bool(msg.components)
+            or content.startswith(_PING_PREFIXES)
+            or "**your turn**" in content
+        )
     title = msg.embeds[0].title or ""
     if title.startswith(("🏁 Finished", "🏁 PUG Finished")):
         return False
@@ -140,6 +144,7 @@ class ChannelPugState:
     session: PugSession
     message: discord.Message | None = None
     ping_message: discord.Message | None = None
+    stale_ping_messages: list[discord.Message] = field(default_factory=list)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     timer_task: asyncio.Task[None] | None = None
     monitor_task: asyncio.Task[None] | None = None
@@ -151,6 +156,7 @@ class ChannelPugState:
     current_view: discord.ui.View | None = None
     queue_last_active: dict[int, float] = field(default_factory=dict)
     queue_nudge_deadlines: dict[int, int] = field(default_factory=dict)
+    pending_expired_names: list[str] = field(default_factory=list)
     draft_pick_deadline: int | None = None
     draft_pick_index_for_timer: int | None = None
     draft_class_uids: dict[str, int] = field(default_factory=dict)
@@ -306,7 +312,7 @@ class PugCog(commands.Cog):
             return 0
         deleted = 0
         try:
-            async for msg in channel.history(limit=25):
+            async for msg in channel.history(limit=50):
                 if is_stale_pug_message(msg, self.bot.user.id):
                     try:
                         await msg.delete()
@@ -390,13 +396,38 @@ class PugCog(commands.Cog):
             return f"**{player.display_name}**" if player else f"**Sim#{abs(user_id)}**"
         return f"<@{user_id}>"
 
+    async def _try_delete_message(self, msg: discord.Message) -> bool:
+        """Delete a Discord message; return True if deleted or already gone."""
+        try:
+            await msg.delete()
+            return True
+        except discord.NotFound:
+            return True
+        except Exception as exc:
+            logger.warning(
+                "Failed to delete message %s: %s", getattr(msg, "id", "?"), exc
+            )
+            return False
+
+    async def _flush_stale_pings(self, state: ChannelPugState) -> None:
+        if not state.stale_ping_messages:
+            return
+        remaining: list[discord.Message] = []
+        seen_ids: set[int] = set()
+        for msg in state.stale_ping_messages:
+            key = id(msg)
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+            if not await self._try_delete_message(msg):
+                remaining.append(msg)
+        state.stale_ping_messages = remaining
+
     async def _clear_ping(self, state: ChannelPugState) -> None:
         if state.ping_message is not None:
-            try:
-                await state.ping_message.delete()
-            except discord.HTTPException:
-                pass
+            state.stale_ping_messages.append(state.ping_message)
             state.ping_message = None
+        await self._flush_stale_pings(state)
 
     async def _set_ping(
         self,
@@ -588,6 +619,7 @@ class PugCog(commands.Cog):
                 logger.warning("Failed to send queue nudge message: %s", exc)
             return
 
+        await self._flush_stale_pings(state)
         if state.ping_message is not None:
             try:
                 await state.ping_message.edit(
@@ -596,8 +628,11 @@ class PugCog(commands.Cog):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
-            except discord.HTTPException:
-                pass
+            except discord.NotFound:
+                state.ping_message = None
+            except discord.HTTPException as exc:
+                logger.warning("Failed to edit queue nudge message, replacing: %s", exc)
+                await self._clear_ping(state)
         try:
             state.ping_message = await channel.send(
                 content,
@@ -625,6 +660,15 @@ class PugCog(commands.Cog):
         newly_nudged: list[int] = []
         removed_names: list[str] = []
         nudge_changed = False
+
+        # Prune any stale nudge/activity entries for players no longer in the queue
+        for uid in list(state.queue_nudge_deadlines.keys()):
+            if uid not in state.session.players:
+                state.queue_nudge_deadlines.pop(uid, None)
+                nudge_changed = True
+        for uid in list(state.queue_last_active.keys()):
+            if uid not in state.session.players:
+                state.queue_last_active.pop(uid, None)
 
         for uid in list(state.session.players.keys()):
             if uid < 0:
@@ -661,15 +705,39 @@ class PugCog(commands.Cog):
                 nudge_changed = True
 
         if removed_names:
-            await self._refresh_message(
-                channel,
-                state,
-                status_note=f"Expired: {', '.join(removed_names)}",
-            )
-        if nudge_changed:
+            state.pending_expired_names.extend(removed_names)
+
+        refresh_err: Exception | None = None
+        if state.pending_expired_names:
+            note_names = list(state.pending_expired_names)
+            try:
+                await self._refresh_message(
+                    channel,
+                    state,
+                    status_note=f"Expired: {', '.join(note_names)}",
+                )
+                state.pending_expired_names.clear()
+            except Exception as exc:
+                refresh_err = exc
+                logger.warning(
+                    "Failed to refresh queue embed after expiry in channel %s: %s",
+                    channel.id,
+                    exc,
+                )
+
+        needs_ping_reconcile = (
+            nudge_changed
+            or bool(state.stale_ping_messages)
+            or (not state.queue_nudge_deadlines and state.ping_message is not None)
+            or (bool(state.queue_nudge_deadlines) and state.ping_message is None)
+        )
+        if needs_ping_reconcile:
             await self._sync_nudge_message(
                 channel, state, newly_nudged=newly_nudged or None
             )
+
+        if refresh_err is not None:
+            raise refresh_err
 
     def _schedule_queue_expiry(
         self, channel: discord.TextChannel, state: ChannelPugState
@@ -680,17 +748,20 @@ class PugCog(commands.Cog):
             return
 
         async def _sweeper() -> None:
-            try:
-                while True:
+            while True:
+                try:
                     await asyncio.sleep(30)
                     async with state.lock:
                         if state.session.phase != PugPhase.QUEUE:
                             return
                         await self._sweep_queue_expiry(channel, state)
-            except asyncio.CancelledError:
-                return
-            except Exception:
-                logger.exception("Queue expiry sweeper error in channel %s", channel.id)
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    logger.exception(
+                        "Queue expiry sweeper error in channel %s; will retry",
+                        channel.id,
+                    )
 
         state.timer_task = asyncio.create_task(_sweeper())
 
@@ -807,6 +878,7 @@ class PugCog(commands.Cog):
                 logger.warning("Failed to send draft ping message: %s", exc)
             return
 
+        await self._flush_stale_pings(state)
         if state.ping_message is not None:
             try:
                 await state.ping_message.edit(
@@ -814,8 +886,11 @@ class PugCog(commands.Cog):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
-            except discord.HTTPException:
-                pass
+            except discord.NotFound:
+                state.ping_message = None
+            except discord.HTTPException as exc:
+                logger.warning("Failed to edit draft ping message, replacing: %s", exc)
+                await self._clear_ping(state)
         try:
             state.ping_message = await channel.send(
                 content, allowed_mentions=discord.AllowedMentions.none()
@@ -907,6 +982,7 @@ class PugCog(commands.Cog):
         state.captain_override_unlocked = False
         self._cancel_timer(state)
         state.queue_nudge_deadlines.clear()
+        state.pending_expired_names.clear()
 
         in_draft = session.phase in (
             PugPhase.DRAFT_PLAYER_PICK,
@@ -1558,6 +1634,7 @@ class PugCog(commands.Cog):
                 await self._enter_phase(channel, state)
             else:
                 state.queue_last_active[player.user_id] = time.time()
+                state.pending_expired_names.clear()
                 await self._refresh_message(channel, state)
 
     async def handle_leave(
@@ -1577,10 +1654,16 @@ class PugCog(commands.Cog):
                 return
 
             state.queue_last_active.pop(interaction.user.id, None)
+            state.pending_expired_names.clear()
             was_nudged = state.queue_nudge_deadlines.pop(interaction.user.id, None) is not None
-            await self._refresh_message(channel, state)
-            if was_nudged:
-                await self._sync_nudge_message(channel, state)
+            try:
+                await self._refresh_message(channel, state)
+            finally:
+                if was_nudged or (
+                    not state.queue_nudge_deadlines
+                    and (state.ping_message is not None or state.stale_ping_messages)
+                ):
+                    await self._sync_nudge_message(channel, state)
 
     async def handle_still_here(
         self, interaction: discord.Interaction, channel_id: int
@@ -1593,7 +1676,17 @@ class PugCog(commands.Cog):
 
         async with state.lock:
             uid = interaction.user.id
+            msg = interaction.message
+            is_stale_msg = msg is not None and (
+                state.session.phase != PugPhase.QUEUE
+                or not state.queue_nudge_deadlines
+                or (state.ping_message is not None and msg.id != state.ping_message.id)
+            )
             if state.session.phase != PugPhase.QUEUE or uid not in state.session.players:
+                if is_stale_msg and msg is not None:
+                    await self._try_delete_message(msg)
+                    if state.ping_message is not None and state.ping_message.id == msg.id:
+                        state.ping_message = None
                 await interaction.followup.send(
                     "You are not currently in the queue.", ephemeral=True
                 )
@@ -1607,6 +1700,12 @@ class PugCog(commands.Cog):
                     "✅ Kept your spot in the queue!", ephemeral=True
                 )
             else:
+                if is_stale_msg and msg is not None:
+                    await self._try_delete_message(msg)
+                elif not state.queue_nudge_deadlines and (
+                    state.ping_message is not None or state.stale_ping_messages
+                ):
+                    await self._clear_ping(state)
                 await interaction.followup.send(
                     "✅ Your queue timer has been refreshed.", ephemeral=True
                 )
@@ -2065,11 +2164,21 @@ class PugCog(commands.Cog):
                 await interaction.response.send_message(str(exc), ephemeral=True)
                 return
 
+            was_nudged = False
+            if state.session.phase == PugPhase.QUEUE:
+                state.queue_last_active.pop(out_player.id, None)
+                state.queue_last_active[in_player.id] = time.time()
+                was_nudged = (
+                    state.queue_nudge_deadlines.pop(out_player.id, None) is not None
+                )
+
             await self._refresh_message(
                 interaction.channel,
                 state,
                 status_note=f"Subbed {in_player.display_name} in for {out_player.display_name} ({slot})",
             )
+            if was_nudged:
+                await self._sync_nudge_message(interaction.channel, state)
             if (
                 self.config.dm_connect
                 and state.session.phase == PugPhase.LIVE
