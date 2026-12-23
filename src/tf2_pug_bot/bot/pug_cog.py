@@ -65,7 +65,7 @@ _ACTIVE_EMBED_PREFIXES: tuple[str, ...] = (
 )
 
 
-_PING_PREFIXES: tuple[str, ...] = ("🔔", "👑", "⏱️", "Still in queue?")
+_PING_PREFIXES: tuple[str, ...] = ("🔔", "👑", "⏱️", "🔵", "🔴", "Still in queue?")
 
 
 def is_player_queue_immune(member: discord.Member, config: BotConfig) -> bool:
@@ -151,6 +151,12 @@ class ChannelPugState:
     current_view: discord.ui.View | None = None
     queue_last_active: dict[int, float] = field(default_factory=dict)
     queue_nudge_deadlines: dict[int, int] = field(default_factory=dict)
+    draft_pick_deadline: int | None = None
+    draft_pick_index_for_timer: int | None = None
+    draft_class_uids: dict[str, int] = field(default_factory=dict)
+    draft_class_deadlines: dict[str, int] = field(default_factory=dict)
+    draft_class_override_unlocked: dict[str, bool] = field(default_factory=dict)
+    draft_notified_keys: set[tuple] = field(default_factory=set)
 
 
 class PugCog(commands.Cog):
@@ -688,6 +694,207 @@ class PugCog(commands.Cog):
 
         state.timer_task = asyncio.create_task(_sweeper())
 
+    def _clear_draft_tracking(self, state: ChannelPugState) -> None:
+        state.draft_pick_deadline = None
+        state.draft_pick_index_for_timer = None
+        state.draft_class_uids.clear()
+        state.draft_class_deadlines.clear()
+        state.draft_class_override_unlocked.clear()
+        state.draft_notified_keys.clear()
+
+    def _sync_draft_deadlines(
+        self, state: ChannelPugState, *, now: float | None = None
+    ) -> list[tuple[tuple, int | None, str]]:
+        """Update independent draft deadlines and build active ping lines."""
+        ts = time.time() if now is None else now
+        session = state.session
+
+        if session.can_draft_next_player():
+            if state.draft_pick_index_for_timer != session.draft_picks_made:
+                state.draft_pick_index_for_timer = session.draft_picks_made
+                state.draft_pick_deadline = int(ts) + self.config.draft_pick_timeout
+        else:
+            state.draft_pick_index_for_timer = None
+            state.draft_pick_deadline = None
+
+        for tname in list(state.draft_class_uids.keys()):
+            if tname not in session.pending_class_picks:
+                state.draft_class_uids.pop(tname, None)
+                state.draft_class_deadlines.pop(tname, None)
+                state.draft_class_override_unlocked.pop(tname, None)
+
+        for tname, uid in session.pending_class_picks.items():
+            if state.draft_class_uids.get(tname) != uid:
+                state.draft_class_uids[tname] = uid
+                state.draft_class_deadlines[tname] = (
+                    int(ts) + self.config.class_pick_timeout
+                )
+                state.draft_class_override_unlocked[tname] = False
+
+        prompts: list[tuple[tuple, int | None, str]] = []
+        if session.can_draft_next_player() and state.draft_pick_deadline is not None:
+            team = session.active_team
+            cap_id = team.captain_id
+            dot = "🔵" if team.name == "BLU" else "🔴"
+            key = ("pick", session.draft_picks_made)
+            notify_uid = cap_id if (cap_id is not None and cap_id > 0) else None
+            line = (
+                f"{dot} {self._display_mention(session, cap_id)} — pick a player for "
+                f"**{team.name}** (<t:{state.draft_pick_deadline}:R>)"
+            )
+            prompts.append((key, notify_uid, line))
+
+        for tname in ("BLU", "RED"):
+            uid = session.pending_class_picks.get(tname)
+            deadline = state.draft_class_deadlines.get(tname)
+            if uid is None or deadline is None:
+                continue
+            dot = "🔵" if tname == "BLU" else "🔴"
+            auto_badge = " 🎲" if uid in session.auto_picked_ids else ""
+            if state.draft_class_override_unlocked.get(tname):
+                cap_id = session.team_by_name(tname).captain_id
+                key = ("override", tname, uid)
+                notify_uid = cap_id if (cap_id is not None and cap_id > 0) else None
+                line = (
+                    f"⏱️ {self._display_mention(session, cap_id)} (**{tname}** Override) — "
+                    f"pick class for {self._display_mention(session, uid)}{auto_badge} "
+                    f"(<t:{deadline}:R>)"
+                )
+            else:
+                key = ("class", tname, uid)
+                notify_uid = uid if uid > 0 else None
+                line = (
+                    f"{dot} {self._display_mention(session, uid)}{auto_badge} — "
+                    f"pick your class for **{tname}** (<t:{deadline}:R>)"
+                )
+            prompts.append((key, notify_uid, line))
+
+        return prompts
+
+    async def _sync_draft_ping_message(
+        self,
+        channel: discord.TextChannel,
+        state: ChannelPugState,
+        prompts: list[tuple[tuple, int | None, str]],
+    ) -> None:
+        if not prompts:
+            state.draft_notified_keys.clear()
+            await self._clear_ping(state)
+            return
+
+        newly_notified = list(
+            dict.fromkeys(
+                notify_uid
+                for key, notify_uid, _ in prompts
+                if key not in state.draft_notified_keys and notify_uid is not None
+            )
+        )
+        state.draft_notified_keys = {key for key, _, _ in prompts}
+        content = "\n".join(line for _, _, line in prompts)
+
+        if newly_notified:
+            await self._clear_ping(state)
+            allowed = discord.AllowedMentions(
+                users=[discord.Object(id=uid) for uid in newly_notified],
+                roles=False,
+                everyone=False,
+            )
+            try:
+                state.ping_message = await channel.send(
+                    content, allowed_mentions=allowed
+                )
+            except discord.HTTPException as exc:
+                logger.warning("Failed to send draft ping message: %s", exc)
+            return
+
+        if state.ping_message is not None:
+            try:
+                await state.ping_message.edit(
+                    content=content,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            except discord.HTTPException:
+                pass
+        try:
+            state.ping_message = await channel.send(
+                content, allowed_mentions=discord.AllowedMentions.none()
+            )
+        except discord.HTTPException as exc:
+            logger.warning("Failed to update draft ping message: %s", exc)
+
+    def _schedule_draft_watchdog(
+        self, channel: discord.TextChannel, state: ChannelPugState
+    ) -> None:
+        self._cancel_timer(state)
+        deadlines: list[int] = []
+        if state.draft_pick_deadline is not None:
+            deadlines.append(state.draft_pick_deadline)
+        deadlines.extend(state.draft_class_deadlines.values())
+        if not deadlines:
+            return
+        next_deadline = min(deadlines)
+
+        async def _watchdog() -> None:
+            try:
+                wait_for = max(0.0, next_deadline - time.time())
+                await asyncio.sleep(wait_for)
+                await self._on_draft_deadline(channel, state)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception("Draft watchdog error in channel %s", channel.id)
+
+        state.timer_task = asyncio.create_task(_watchdog())
+
+    async def _on_draft_deadline(
+        self, channel: discord.TextChannel, state: ChannelPugState
+    ) -> None:
+        async with state.lock:
+            session = state.session
+            if session.phase not in (
+                PugPhase.DRAFT_PLAYER_PICK,
+                PugPhase.DRAFT_CLASS_PICK,
+            ):
+                return
+
+            now = time.time()
+            notes: list[str] = []
+
+            # 1. Resolve expired class picks / captain overrides
+            for tname in ("BLU", "RED"):
+                deadline = state.draft_class_deadlines.get(tname)
+                if (
+                    tname in session.pending_class_picks
+                    and deadline is not None
+                    and now >= deadline - 0.5
+                ):
+                    if state.draft_class_override_unlocked.get(tname):
+                        player, chosen = session.auto_pick_drafted_class(
+                            team_name=tname
+                        )
+                        notes.append(f"🎲 Auto-picked {player.display_name} → {chosen.value}")
+                    else:
+                        state.draft_class_override_unlocked[tname] = True
+                        state.draft_class_deadlines[tname] = (
+                            int(now) + self.config.class_pick_timeout
+                        )
+
+            # 2. Resolve expired captain player pick
+            if (
+                session.can_draft_next_player()
+                and state.draft_pick_deadline is not None
+                and now >= state.draft_pick_deadline - 0.5
+            ):
+                chosen = session.auto_draft_player()
+                notes.append(f"🎲 Captain timed out — auto-picked {chosen.display_name}")
+
+            await self._enter_phase(
+                channel,
+                state,
+                status_note=" • ".join(notes) if notes else None,
+            )
+
     async def _enter_phase(
         self,
         channel: discord.TextChannel,
@@ -700,6 +907,13 @@ class PugCog(commands.Cog):
         state.captain_override_unlocked = False
         self._cancel_timer(state)
         state.queue_nudge_deadlines.clear()
+
+        in_draft = session.phase in (
+            PugPhase.DRAFT_PLAYER_PICK,
+            PugPhase.DRAFT_CLASS_PICK,
+        )
+        if not in_draft:
+            self._clear_draft_tracking(state)
 
         if session.phase in (
             PugPhase.READY_UP,
@@ -766,28 +980,14 @@ class PugCog(commands.Cog):
                 ping = f"👑 {blu_label} (**BLU**) & {red_label} (**RED**) — pick your classes above!"
             await self._refresh_message(channel, state, status_note=status_note)
 
-        elif session.phase == PugPhase.DRAFT_PLAYER_PICK:
-            self._schedule_phase_timer(
-                channel,
-                state,
-                self.config.draft_pick_timeout,
-                self._on_draft_pick_timeout,
-            )
-            cap_id = session.active_team.captain_id
-            if cap_id is not None and cap_id > 0:
-                ping = f"<@{cap_id}> — **your turn** to pick a player for **{session.active_team.name}**!"
+        elif in_draft:
+            prompts = self._sync_draft_deadlines(state)
+            self._schedule_draft_watchdog(channel, state)
             await self._refresh_message(channel, state, status_note=status_note)
-
-        elif session.phase == PugPhase.DRAFT_CLASS_PICK:
-            self._schedule_phase_timer(
-                channel,
-                state,
-                self.config.class_pick_timeout,
-                self._on_class_pick_timeout,
-            )
-            if session.pending_player_id is not None and session.pending_player_id > 0:
-                ping = f"<@{session.pending_player_id}> — **your turn** to pick your class for **{session.active_team.name}**!"
-            await self._refresh_message(channel, state, status_note=status_note)
+            await self._sync_draft_ping_message(channel, state, prompts)
+            if self.config.dev_mode and any(uid < 0 for uid in session.players):
+                asyncio.create_task(self._drive_sim_players(channel, state))
+            return
 
         elif session.phase == PugPhase.MAP_VOTE:
             self._schedule_phase_timer(
@@ -863,57 +1063,6 @@ class PugCog(commands.Cog):
                 channel,
                 state,
                 status_note=f"Auto-picked: {summary}" if summary else None,
-            )
-
-    async def _on_draft_pick_timeout(
-        self, channel: discord.TextChannel, state: ChannelPugState
-    ) -> None:
-        async with state.lock:
-            if state.session.phase != PugPhase.DRAFT_PLAYER_PICK:
-                return
-            chosen = state.session.auto_draft_player()
-            await self._enter_phase(
-                channel,
-                state,
-                status_note=f"Captain timed out — auto-picked {chosen.display_name}",
-            )
-
-    async def _on_class_pick_timeout(
-        self, channel: discord.TextChannel, state: ChannelPugState
-    ) -> None:
-        async with state.lock:
-            if state.session.phase != PugPhase.DRAFT_CLASS_PICK:
-                return
-            state.captain_override_unlocked = True
-            self._schedule_phase_timer(
-                channel,
-                state,
-                self.config.class_pick_timeout,
-                self._on_captain_override_timeout,
-            )
-            pending_label = self._display_mention(
-                state.session, state.session.pending_player_id
-            )
-            cap_id = state.session.active_team.captain_id
-            cap_label = self._display_mention(state.session, cap_id)
-            ping = f"⏱️ {pending_label} timed out — {cap_label} can override above!"
-            await self._refresh_message(channel, state)
-            await self._set_ping(channel, state, ping)
-
-            if self.config.dev_mode and cap_id is not None and cap_id < 0:
-                asyncio.create_task(self._drive_sim_players(channel, state))
-
-    async def _on_captain_override_timeout(
-        self, channel: discord.TextChannel, state: ChannelPugState
-    ) -> None:
-        async with state.lock:
-            if state.session.phase != PugPhase.DRAFT_CLASS_PICK:
-                return
-            player, chosen = state.session.auto_pick_drafted_class()
-            await self._enter_phase(
-                channel,
-                state,
-                status_note=f"🎲 Auto-picked {player.display_name} → {chosen.value}",
             )
 
     async def _on_map_vote_timeout(
@@ -1093,7 +1242,7 @@ class PugCog(commands.Cog):
                     return
 
                 prev_phase = session.phase
-                prev_pending = session.pending_player_id
+                prev_pending = dict(session.pending_class_picks)
                 prev_picks = session.draft_picks_made
                 acted = False
 
@@ -1138,42 +1287,50 @@ class PugCog(commands.Cog):
                             session.pick_captain_class(cap_id, random.choice(allowed))
                             acted = True
 
-                elif session.phase == PugPhase.DRAFT_PLAYER_PICK:
-                    cap_id = session.active_team.captain_id
-                    if cap_id is not None and cap_id < 0:
-                        _, eligible = session.eligible_draft_players()
-                        if eligible:
-                            session.draft_player(cap_id, eligible[0].user_id)
+                elif session.phase in (
+                    PugPhase.DRAFT_PLAYER_PICK,
+                    PugPhase.DRAFT_CLASS_PICK,
+                ):
+                    # Drive any sim pending class picks (or sim captain overrides)
+                    for tname, pending in list(session.pending_class_picks.items()):
+                        team = session.team_by_name(tname)
+                        cap_id = team.captain_id
+                        if pending < 0:
+                            allowed, _ = session.eligible_classes_for(
+                                session.players[pending],
+                                team,
+                                is_captain_pick=False,
+                            )
+                            session.pick_drafted_class(
+                                pending, random.choice(allowed), team_name=tname
+                            )
+                            acted = True
+                        elif (
+                            state.draft_class_override_unlocked.get(tname)
+                            and cap_id is not None
+                            and cap_id < 0
+                        ):
+                            allowed, _ = session.eligible_classes_for(
+                                session.players[pending],
+                                team,
+                                is_captain_pick=False,
+                            )
+                            session.pick_drafted_class(
+                                cap_id,
+                                random.choice(allowed),
+                                team_name=tname,
+                                allow_captain_override=True,
+                            )
                             acted = True
 
-                elif session.phase == PugPhase.DRAFT_CLASS_PICK:
-                    pending = session.pending_player_id
-                    cap_id = session.active_team.captain_id
-                    if pending is not None and pending < 0:
-                        allowed, _ = session.eligible_classes_for(
-                            session.players[pending],
-                            session.active_team,
-                            is_captain_pick=False,
-                        )
-                        session.pick_drafted_class(pending, random.choice(allowed))
-                        acted = True
-                    elif (
-                        pending is not None
-                        and state.captain_override_unlocked
-                        and cap_id is not None
-                        and cap_id < 0
-                    ):
-                        allowed, _ = session.eligible_classes_for(
-                            session.players[pending],
-                            session.active_team,
-                            is_captain_pick=False,
-                        )
-                        session.pick_drafted_class(
-                            cap_id,
-                            random.choice(allowed),
-                            allow_captain_override=True,
-                        )
-                        acted = True
+                    # Drive sim captain player pick if drafting is open
+                    if session.can_draft_next_player():
+                        cap_id = session.active_team.captain_id
+                        if cap_id is not None and cap_id < 0:
+                            _, eligible = session.eligible_draft_players()
+                            if eligible:
+                                session.draft_player(cap_id, eligible[0].user_id)
+                                acted = True
 
                 elif session.phase == PugPhase.MAP_VOTE:
                     # Spread sim votes across up to 4 maps so none hits majority before you vote
@@ -1188,7 +1345,7 @@ class PugCog(commands.Cog):
 
                 if (
                     session.phase != prev_phase
-                    or session.pending_player_id != prev_pending
+                    or session.pending_class_picks != prev_pending
                     or session.draft_picks_made != prev_picks
                 ):
                     await self._enter_phase(channel, state)
@@ -1589,7 +1746,12 @@ class PugCog(commands.Cog):
             await self._enter_phase(channel, state)
 
     async def handle_draft_class_pick(
-        self, interaction: discord.Interaction, channel_id: int, chosen: TF2Class
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        chosen: TF2Class,
+        *,
+        team_name: str | None = None,
     ) -> None:
         resolved = await self._require_state(interaction, channel_id)
         if resolved is None:
@@ -1598,11 +1760,18 @@ class PugCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
 
         async with state.lock:
+            allow_override = (
+                state.draft_class_override_unlocked.get(team_name, False)
+                if team_name is not None
+                else any(state.draft_class_override_unlocked.values())
+                or state.captain_override_unlocked
+            )
             try:
                 state.session.pick_drafted_class(
                     interaction.user.id,
                     chosen,
-                    allow_captain_override=state.captain_override_unlocked,
+                    team_name=team_name,
+                    allow_captain_override=allow_override,
                 )
             except PugError as exc:
                 await interaction.followup.send(str(exc), ephemeral=True)

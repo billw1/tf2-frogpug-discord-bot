@@ -252,14 +252,25 @@ def test_draft_order_bar_visualization() -> None:
     session.phase = PugPhase.DRAFT_PLAYER_PICK
     session.draft_picks_made = 3
     session.blu.captain_id = 1
-    session.players[1] = Player(1, "Cap")
+    session.players = {i: Player(i, f"P{i}") for i in range(1, 19)}
+    session.unpicked_ids = list(range(6, 19))
     counter, strip = format_draft_order_bar(session)
     assert counter == "Pick 4/16"
     assert strip == "✓✓✓**[🔵]** 🔵🔴🔴🔵 🔵🔴🔴🔵 🔵🔴🔴🔵"
 
-    # Counter sits on timer line, strip sits on its own line below
-    embed = build_pug_embed(session, deadline_ts=2000, total_seconds=120)
-    assert f"· {counter}\n{strip}" in (embed.description or "")
+    # Embed description shows clean counter + strip (prompts & timers live in ping message)
+    embed = build_pug_embed(session)
+    assert f"**{counter}**\n{strip}" in (embed.description or "")
+
+    # Pending in-flight class pick renders ⏳ at its pick slot
+    session.pending_class_picks = {"RED": 5}
+    session.pending_pick_indices = {"RED": 2}
+    assert format_draft_order_bar(session) == (
+        "Pick 4/16",
+        "✓✓⏳**[🔵]** 🔵🔴🔴🔵 🔵🔴🔴🔵 🔵🔴🔴🔵",
+    )
+    session.pending_class_picks.clear()
+    session.pending_pick_indices.clear()
 
     # Restricted snake with 3 (odd) Tadpoles shows │ reset marker + 4-pick chunks after
     session.mode = PugMode.RESTRICTED
@@ -325,15 +336,17 @@ async def test_sim_driver_does_not_rebuild_view_on_human_turn(monkeypatch) -> No
     await cog._drive_sim_players(channel, state)
     assert refresh_called is False
 
-    # Draft select menus also use deterministic custom_ids
+    # Draft select menus use deterministic custom_ids & lead with the person's name
     dpv1 = DraftPlayerView(cog, 42, session)
     dpv2 = DraftPlayerView(cog, 42, session)
     assert dpv1.children[0].custom_id == dpv2.children[0].custom_id == "pug_draft_player:42"
+    assert dpv1.children[0].placeholder == "HumanCap — pick player (BLU · Tadpoles)"
 
-    session.pending_player_id = -2
+    session.pending_class_picks = {"BLU": -2}
     dcv1 = DraftClassView(cog, 42, session)
     dcv2 = DraftClassView(cog, 42, session)
-    assert dcv1.children[0].custom_id == dcv2.children[0].custom_id == "pug_draft_class:42"
+    assert dcv1.children[0].custom_id == dcv2.children[0].custom_id == "pug_draft_class:42:BLU"
+    assert dcv1.children[0].placeholder == "SimTadpole — pick class (BLU)"
 
 
 async def test_lobby_vc_status_formatting_and_dedup() -> None:
@@ -656,3 +669,78 @@ async def test_live_role_sync_on_member_update_updates_queued_player() -> None:
     # Non-role/non-name updates (e.g. status only) are ignored without editing message
     await cog.on_member_update(after, after)
     assert msg.edit.await_count == 1
+
+
+async def test_draft_overlap_selective_pings_and_view_layout() -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.bot.views import DraftView
+    from tf2_pug_bot.pug.models import Player, PugMode, PugPhase, TF2Class
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=BotConfig(draft_pick_timeout=120, class_pick_timeout=45),
+        serveme=MagicMock(),
+        rcon=MagicMock(),
+        history=MagicMock(),
+    )
+    session = PugSession(team_size=3)
+    session.mode = PugMode.UNRESTRICTED
+    session.phase = PugPhase.DRAFT_PLAYER_PICK
+    session.players = {
+        1: Player(1, "CapBLU"),
+        2: Player(2, "CapRED"),
+        3: Player(3, "Alice"),
+        4: Player(4, "Bob"),
+        5: Player(5, "Charlie"),
+        6: Player(6, "Dave"),
+    }
+    session.blu.captain_id = 1
+    session.red.captain_id = 2
+    session.blu.roster[TF2Class.SCOUT] = session.players[1]
+    session.red.roster[TF2Class.SCOUT] = session.players[2]
+    session.unpicked_ids = [3, 4, 5, 6]
+    session.active_team_name = "BLU"
+
+    sent: list[tuple[str, discord.AllowedMentions]] = []
+
+    async def _fake_send(content: str = "", **kwargs):
+        m = MagicMock()
+        m.delete = AsyncMock()
+        m.edit = AsyncMock()
+        if "allowed_mentions" in kwargs:
+            sent.append((content, kwargs["allowed_mentions"]))
+        return m
+
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 99
+    channel.send = AsyncMock(side_effect=_fake_send)
+    state = ChannelPugState(session=session)
+
+    # Pick #1 starts: pings CapBLU (1)
+    prompts1 = cog._sync_draft_deadlines(state, now=1000.0)
+    await cog._sync_draft_ping_message(channel, state, prompts1)
+    assert len(sent) == 1
+    assert [u.id for u in sent[0][1].users] == [1]
+
+    # CapBLU drafts Alice (3) -> overlap opens for CapRED (2) + Alice (3)!
+    session.draft_player(1, 3)
+    view = DraftView(cog, 99, session)
+    assert len(view.children) == 2
+    assert view.children[0].placeholder == "CapRED — pick player (RED)"
+    assert view.children[1].placeholder == "Alice — pick class (BLU)"
+
+    prompts2 = cog._sync_draft_deadlines(state, now=1005.0)
+    await cog._sync_draft_ping_message(channel, state, prompts2)
+    assert len(sent) == 2
+    assert set(u.id for u in sent[1][1].users) == {2, 3}
+
+    # CapRED drafts Bob (4) while Alice is still picking -> ONLY Bob (4) is pinged, NOT Alice (3)!
+    session.draft_player(2, 4)
+    prompts3 = cog._sync_draft_deadlines(state, now=1010.0)
+    await cog._sync_draft_ping_message(channel, state, prompts3)
+    assert len(sent) == 3
+    assert "<@3>" in sent[2][0] and "<@4>" in sent[2][0]
+    assert [u.id for u in sent[2][1].users] == [4]

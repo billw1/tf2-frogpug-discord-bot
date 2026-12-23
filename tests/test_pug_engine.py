@@ -445,8 +445,7 @@ def test_full_9v9_last_pick_auto_assigns_team_and_class() -> None:
         cap_id = session.active_team.captain_id
         assert cap_id is not None
         target_id = session.unpicked_ids[0]
-        phase = session.draft_player(cap_id, target_id)
-        assert phase == PugPhase.DRAFT_CLASS_PICK
+        session.draft_player(cap_id, target_id)
         cls = remaining_classes[idx // 2]
         session.pick_drafted_class(target_id, cls)
 
@@ -483,8 +482,8 @@ def test_snake_draft_16_pick_order() -> None:
         cap_id = session.active_team.captain_id
         assert cap_id is not None
         target_id = session.unpicked_ids[0]
-        phase = session.draft_player(cap_id, target_id)
-        if phase == PugPhase.DRAFT_CLASS_PICK:
+        session.draft_player(cap_id, target_id)
+        if target_id in session.pending_class_picks.values():
             session.pick_drafted_class(target_id, remaining_classes[idx // 2])
     # 16th pick was auto-assigned to the remaining team
     observed_order.append("BLU" if session.blu.class_of(18) == TF2Class.SPY else "RED")
@@ -515,8 +514,8 @@ def test_alternating_draft_order_option() -> None:
         cap_id = session.active_team.captain_id
         assert cap_id is not None
         target_id = session.unpicked_ids[0]
-        phase = session.draft_player(cap_id, target_id)
-        if phase == PugPhase.DRAFT_CLASS_PICK:
+        session.draft_player(cap_id, target_id)
+        if target_id in session.pending_class_picks.values():
             session.pick_drafted_class(target_id, remaining_classes[idx // 2])
     observed_order.append("BLU" if session.blu.class_of(18) == TF2Class.SPY else "RED")
 
@@ -581,23 +580,27 @@ def test_restricted_snake_odd_tadpole_compensation(
 
     observed_order: list[str] = []
     while session.phase in (PugPhase.DRAFT_PLAYER_PICK, PugPhase.DRAFT_CLASS_PICK):
-        if session.phase == PugPhase.DRAFT_PLAYER_PICK:
-            observed_order.append(session.active_team.name)
+        if session.can_draft_next_player():
+            team_name = session.active_team.name
+            observed_order.append(team_name)
             cap_id = session.active_team.captain_id
             assert cap_id is not None
             _, eligible = session.eligible_draft_players()
             target = eligible[0]
-            phase = session.draft_player(cap_id, target.user_id)
-            if phase == PugPhase.DRAFT_CLASS_PICK:
-                allowed, _ = session.eligible_classes_for(target, session.active_team)
-                session.pick_drafted_class(target.user_id, allowed[0])
+            session.draft_player(cap_id, target.user_id)
+            if team_name in session.pending_class_picks:
+                team = session.team_by_name(team_name)
+                allowed, _ = session.eligible_classes_for(target, team)
+                session.pick_drafted_class(target.user_id, allowed[0], team_name=team_name)
         else:
-            # Final player auto-drafted into class pick (if >1 class open)
-            observed_order.append(session.active_team.name)
-            assert session.pending_player_id is not None
-            target = session.players[session.pending_player_id]
-            allowed, _ = session.eligible_classes_for(target, session.active_team)
-            session.pick_drafted_class(target.user_id, allowed[0])
+            # Resolve any pending class pick (e.g. final auto-drafted player)
+            tname, puid = next(iter(session.pending_class_picks.items()))
+            if len(observed_order) < session.draft_picks_made:
+                observed_order.append(tname)
+            target = session.players[puid]
+            team = session.team_by_name(tname)
+            allowed, _ = session.eligible_classes_for(target, team)
+            session.pick_drafted_class(target.user_id, allowed[0], team_name=tname)
 
     # If the 16th pick was auto-assigned directly to MAP_VOTE (1 open class), append its team
     if len(observed_order) == 15:
@@ -608,6 +611,71 @@ def test_restricted_snake_odd_tadpole_compensation(
     assert len(session.blu.roster) == 9
     assert len(session.red.roster) == 9
     assert session.phase == PugPhase.MAP_VOTE
+
+
+def test_cross_team_overlap_and_restricted_tadpole_sync() -> None:
+    # Unrestricted 9v9: Pick #1 (BLU) -> RED can draft Pick #2 immediately while
+    # BLU's pickee is still choosing their class; RED then pauses before Pick #3.
+    session = PugSession(team_size=9, draft_order=DraftOrder.SNAKE)
+    players = _make_players(18)
+    _advance_to_mode_vote(session, players)
+    session.finalize_mode_vote()
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    blu_cap = session.blu.captain_id
+    red_cap = session.red.captain_id
+    assert blu_cap is not None and red_cap is not None
+    session.pick_captain_class(blu_cap, TF2Class.SCOUT)
+    session.pick_captain_class(red_cap, TF2Class.SCOUT)
+
+    # Pick #1: BLU drafts 3 -> RED is immediately open to draft Pick #2!
+    phase = session.draft_player(blu_cap, 3)
+    assert phase == PugPhase.DRAFT_PLAYER_PICK
+    assert session.active_team.name == "RED"
+    assert session.pending_class_picks == {"BLU": 3}
+
+    # Pick #2: RED drafts 4 while 3 is STILL picking class on BLU!
+    phase = session.draft_player(red_cap, 4)
+    # Pick #3 is also RED (snake), so RED must wait for 4's class first
+    assert phase == PugPhase.DRAFT_CLASS_PICK
+    assert session.can_draft_next_player() is False
+    assert session.pending_class_picks == {"BLU": 3, "RED": 4}
+
+    # 4 picks Soldier on RED -> RED is immediately unlocked for Pick #3 while 3 still picks on BLU!
+    phase = session.pick_drafted_class(4, TF2Class.SOLDIER, team_name="RED")
+    assert phase == PugPhase.DRAFT_PLAYER_PICK
+    assert session.active_team.name == "RED"
+    assert session.pending_class_picks == {"BLU": 3}
+
+    # 3 picks Soldier on BLU (no conflict — different teams!)
+    session.pick_drafted_class(3, TF2Class.SOLDIER, team_name="BLU")
+    assert session.pending_class_picks == {}
+
+    # Restricted 9v9 with 2 Tadpoles (3, 4): RED can draft Tadpole 4 while Tadpole 3 picks class,
+    # then non-Tadpole drafting pauses until BOTH Tadpoles finish choosing their classes!
+    r_session = PugSession(team_size=9, draft_order=DraftOrder.SNAKE)
+    r_players = _make_players(18, overrides={3: {"is_tadpole": True}, 4: {"is_tadpole": True}})
+    _advance_to_mode_vote(r_session, r_players)
+    for uid in range(1, 11):
+        r_session.cast_mode_vote(uid, PugMode.RESTRICTED)
+    r_session.volunteer_captain(1)
+    r_session.volunteer_captain(2)
+    r_blu = r_session.blu.captain_id
+    r_red = r_session.red.captain_id
+    assert r_blu is not None and r_red is not None
+    r_session.pick_captain_class(r_blu, TF2Class.SCOUT)
+    r_session.pick_captain_class(r_red, TF2Class.SCOUT)
+
+    # Pick #1: BLU drafts Tadpole 3 -> RED can immediately draft Tadpole 4 in parallel
+    assert r_session.draft_player(r_blu, 3) == PugPhase.DRAFT_PLAYER_PICK
+    # Pick #2: RED drafts Tadpole 4 -> all Tadpoles drafted, must pause until both pick classes
+    assert r_session.draft_player(r_red, 4) == PugPhase.DRAFT_CLASS_PICK
+    assert r_session.can_draft_next_player() is False
+    # Even after RED's Tadpole (4) picks Pyro, BLU's Tadpole (3) is still picking -> still paused!
+    assert r_session.pick_drafted_class(4, TF2Class.PYRO, team_name="RED") == PugPhase.DRAFT_CLASS_PICK
+    # Once BLU's Tadpole (3) picks Heavy -> non-Tadpole drafting unlocks for RED!
+    assert r_session.pick_drafted_class(3, TF2Class.HEAVY, team_name="BLU") == PugPhase.DRAFT_PLAYER_PICK
+    assert r_session.active_team.name == "RED"
 
 
 def test_auto_pick_marks_dice_and_auto_picks_drafted_class() -> None:

@@ -70,7 +70,10 @@ def format_draft_order_bar(session: PugSession) -> tuple[str, str]:
     if not schedule:
         return "", ""
     total = len(schedule)
-    current = min(session.draft_picks_made, total - 1)
+    drafted_count = session.draft_picks_made
+    pending_indices = set(session.pending_pick_indices.values())
+    can_draft = session.can_draft_next_player()
+    current = min(drafted_count, total - 1)
     reset_at = (
         session.draft_tadpole_count
         if (
@@ -84,9 +87,11 @@ def format_draft_order_bar(session: PugSession) -> tuple[str, str]:
 
     def _token(idx: int) -> str:
         dot = "🔵" if schedule[idx] == "BLU" else "🔴"
-        if idx < current:
+        if idx in pending_indices:
+            return "⏳"
+        if idx < drafted_count:
             return "✓"
-        if idx == current:
+        if can_draft and idx == drafted_count:
             return f"**[{dot}]**"
         return dot
 
@@ -103,7 +108,13 @@ def format_draft_order_bar(session: PugSession) -> tuple[str, str]:
     else:
         strip = " ".join(_chunk_range(0, total))
 
-    return f"Pick {current + 1}/{total}", strip
+    if can_draft:
+        counter = f"Pick {drafted_count + 1}/{total}"
+    elif drafted_count >= total:
+        counter = f"Pick {total}/{total}"
+    else:
+        counter = f"Pick {drafted_count}/{total}"
+    return counter, strip
 
 
 def _mention_or_name(user_id: int | None, session: PugSession) -> str:
@@ -205,6 +216,12 @@ def _format_team_roster(
             )
         else:
             lines.append(f"{prefix} —")
+    pending_uid = session.pending_class_picks.get(team.name)
+    if pending_uid is not None and pending_uid in session.players:
+        auto_badge = " 🎲" if pending_uid in session.auto_picked_ids else ""
+        lines.append(
+            f"⏳ {_mention_or_name(pending_uid, session)}{auto_badge}"
+        )
     return "\n".join(lines)
 
 
@@ -310,38 +327,24 @@ def build_pug_embed(
     elif session.phase in (PugPhase.DRAFT_PLAYER_PICK, PugPhase.DRAFT_CLASS_PICK):
         team = session.active_team
         pick_counter, order_strip = format_draft_order_bar(session)
-        meta_parts = [part for part in (timer, pick_counter) if part]
-        meta_line = f"\n{' · '.join(meta_parts)}" if meta_parts else ""
-        order_line = f"\n{order_strip}" if order_strip else ""
-        if session.phase == PugPhase.DRAFT_PLAYER_PICK:
+        desc_lines: list[str] = []
+        if session.can_draft_next_player():
             tier_label, _ = session.eligible_draft_players()
-            priority = f"\nPriority: **{tier_label}**" if tier_label else ""
-            prompt = (
-                f"### {team.name} Captain ({_mention_or_name(team.captain_id, session)}) — Pick a Player"
-                f"{priority}{meta_line}{order_line}"
-            )
+            if tier_label:
+                desc_lines.append(f"Priority: **{tier_label}**")
+        if pick_counter:
+            desc_lines.append(f"**{pick_counter}**")
+        if order_strip:
+            desc_lines.append(order_strip)
+
+        if session.can_draft_next_player():
             color = discord.Color.blue() if team.name == "BLU" else discord.Color.red()
         else:
-            auto_badge = (
-                " 🎲"
-                if session.pending_player_id in session.auto_picked_ids
-                else ""
-            )
-            if captain_override_unlocked:
-                prompt = (
-                    f"### ⏱️ {team.name} Captain Override ({_mention_or_name(team.captain_id, session)})\n"
-                    f"Pick class for {_mention_or_name(session.pending_player_id, session)}{auto_badge}{meta_line}{order_line}"
-                )
-            else:
-                prompt = (
-                    f"### {_mention_or_name(session.pending_player_id, session)}{auto_badge} — Pick Your Class ({team.name})"
-                    f"{meta_line}{order_line}"
-                )
             color = discord.Color.purple()
 
         embed = discord.Embed(
             title=f"Draft — {_mode_badge(session.mode)}",
-            description=prompt,
+            description="\n".join(desc_lines) or None,
             color=color,
         )
         embed.add_field(

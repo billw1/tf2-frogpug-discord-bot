@@ -45,7 +45,8 @@ class PugSession:
     active_team_name: str = "BLU"
     draft_picks_made: int = 0
     draft_tadpole_count: int = 0
-    pending_player_id: int | None = None
+    pending_class_picks: dict[str, int] = field(default_factory=dict)
+    pending_pick_indices: dict[str, int] = field(default_factory=dict)
     unpicked_ids: list[int] = field(default_factory=list)
     auto_picked_ids: set[int] = field(default_factory=set)
 
@@ -68,6 +69,23 @@ class PugSession:
     @property
     def inactive_team(self) -> Team:
         return self.red if self.active_team_name == "BLU" else self.blu
+
+    def team_by_name(self, name: str) -> Team:
+        return self.blu if name == "BLU" else self.red
+
+    @property
+    def pending_player_id(self) -> int | None:
+        if self.active_team_name in self.pending_class_picks:
+            return self.pending_class_picks[self.active_team_name]
+        return next(iter(self.pending_class_picks.values()), None)
+
+    @pending_player_id.setter
+    def pending_player_id(self, value: int | None) -> None:
+        if value is None:
+            self.pending_class_picks.clear()
+            self.pending_pick_indices.clear()
+        else:
+            self.pending_class_picks[self.active_team_name] = value
 
     def is_participant(self, user_id: int) -> bool:
         return user_id in self.players
@@ -261,7 +279,8 @@ class PugSession:
         self.draft_tadpole_count = sum(
             1 for uid in self.unpicked_ids if self.players[uid].is_tadpole
         )
-        self.pending_player_id = None
+        self.pending_class_picks.clear()
+        self.pending_pick_indices.clear()
         self.phase = PugPhase.CAPTAIN_CLASS_PICK
         return first_cap, second_cap
 
@@ -405,9 +424,41 @@ class PugSession:
 
         return "", unpicked
 
+    def _has_pending_tadpole(self) -> bool:
+        return self.mode == PugMode.RESTRICTED and any(
+            self.players[uid].is_tadpole
+            for uid in self.pending_class_picks.values()
+            if uid in self.players
+        )
+
+    def can_draft_next_player(self) -> bool:
+        """Return True if the next captain can draft a player right now.
+
+        Cross-team overlap allows the opposite captain to draft while the other
+        team's drafted player picks their class, while pausing when:
+        - The next picking team still has its own pending class pick (so a
+          captain always sees their updated roster before picking again).
+        - In Restricted mode, all Tadpoles have been drafted and a Tadpole is
+          still choosing their class (so Tadpole class bans stay exact).
+        """
+        if self.phase not in (PugPhase.DRAFT_PLAYER_PICK, PugPhase.DRAFT_CLASS_PICK):
+            return False
+        if not self.unpicked_ids:
+            return False
+        next_team_name = self._team_for_pick_index(self.draft_picks_made)
+        if next_team_name in self.pending_class_picks:
+            return False
+        if self._has_pending_tadpole():
+            has_unpicked_tadpole = any(
+                self.players[uid].is_tadpole for uid in self.unpicked_ids
+            )
+            if not has_unpicked_tadpole:
+                return False
+        return True
+
     def draft_player(self, captain_id: int, target_user_id: int) -> PugPhase:
-        """Active captain drafts an eligible player, who must then pick their class."""
-        if self.phase != PugPhase.DRAFT_PLAYER_PICK:
+        """Active captain drafts an eligible player, who then picks their class."""
+        if not self.can_draft_next_player():
             raise PugError("Player drafting is not active.")
         if captain_id != self.active_team.captain_id:
             raise PugError(f"It is {self.active_team.name} captain's turn to pick.")
@@ -418,18 +469,20 @@ class PugSession:
         if not any(p.user_id == target_user_id for p in eligible):
             raise PugError(f"Must pick from: {tier_label or 'eligible players'}.")
 
+        team = self.active_team
+        pick_idx = self.draft_picks_made
         self.unpicked_ids.remove(target_user_id)
-        self.pending_player_id = target_user_id
+        self.draft_picks_made += 1
 
-        # If only 1 class remains open on the active team, assign it automatically
-        open_classes = self.active_team.open_classes()
+        # If only 1 class remains open on the picking team, assign it automatically
+        open_classes = team.open_classes()
         if len(open_classes) == 1:
-            self.active_team.roster[open_classes[0]] = self.players[target_user_id]
-            self.pending_player_id = None
-            return self._advance_after_class_picked()
+            team.roster[open_classes[0]] = self.players[target_user_id]
+        else:
+            self.pending_class_picks[team.name] = target_user_id
+            self.pending_pick_indices[team.name] = pick_idx
 
-        self.phase = PugPhase.DRAFT_CLASS_PICK
-        return self.phase
+        return self._sync_draft_state()
 
     def draft_pick_schedule(self) -> list[str]:
         """Return the full sequence of 'BLU'/'RED' turns for the draft.
@@ -478,36 +531,56 @@ class PugSession:
             return schedule[pick_index]
         return "RED" if len(self.blu.roster) >= self.team_size else "BLU"
 
-    def _advance_after_class_picked(self) -> PugPhase:
-        """Advance turn after a drafted player receives their class, auto-placing the last pick."""
-        self.draft_picks_made += 1
-        if not self.unpicked_ids:
+    def _sync_draft_state(self) -> PugPhase:
+        """Advance draft phase, auto-placing the last player once their team is ready."""
+        if len(self.unpicked_ids) == 1:
+            next_team_name = self._team_for_pick_index(self.draft_picks_made)
+            next_team = self.team_by_name(next_team_name)
+            last_uid = self.unpicked_ids[0]
+            blocked_by_tadpole = (
+                self._has_pending_tadpole()
+                and not self.players[last_uid].is_tadpole
+            )
+            if next_team_name not in self.pending_class_picks and not blocked_by_tadpole:
+                pick_idx = self.draft_picks_made
+                self.unpicked_ids.pop(0)
+                self.draft_picks_made += 1
+                open_classes = next_team.open_classes()
+                if len(open_classes) == 1:
+                    next_team.roster[open_classes[0]] = self.players[last_uid]
+                else:
+                    self.pending_class_picks[next_team_name] = last_uid
+                    self.pending_pick_indices[next_team_name] = pick_idx
+
+        if not self.unpicked_ids and not self.pending_class_picks:
             self.phase = PugPhase.MAP_VOTE
             self.map_votes.clear()
             return self.phase
 
-        self.active_team_name = self._team_for_pick_index(self.draft_picks_made)
-
-        # If only 1 unpicked player remains, auto-draft them to the remaining team
-        if len(self.unpicked_ids) == 1:
-            last_uid = self.unpicked_ids.pop(0)
-            open_classes = self.active_team.open_classes()
-            if len(open_classes) == 1:
-                self.active_team.roster[open_classes[0]] = self.players[last_uid]
-                self.pending_player_id = None
-                self.phase = PugPhase.MAP_VOTE
-                self.map_votes.clear()
+        if self.unpicked_ids:
+            next_team_name = self._team_for_pick_index(self.draft_picks_made)
+            self.active_team_name = next_team_name
+            has_unpicked_tadpole = any(
+                self.players[uid].is_tadpole for uid in self.unpicked_ids
+            )
+            blocked_by_tadpole = (
+                self._has_pending_tadpole() and not has_unpicked_tadpole
+            )
+            if next_team_name not in self.pending_class_picks and not blocked_by_tadpole:
+                self.phase = PugPhase.DRAFT_PLAYER_PICK
                 return self.phase
-            self.pending_player_id = last_uid
-            self.phase = PugPhase.DRAFT_CLASS_PICK
-            return self.phase
 
-        self.phase = PugPhase.DRAFT_PLAYER_PICK
+        if (
+            self.active_team_name not in self.pending_class_picks
+            and self.pending_class_picks
+        ):
+            self.active_team_name = next(iter(self.pending_class_picks.keys()))
+        self.phase = PugPhase.DRAFT_CLASS_PICK
         return self.phase
 
     def auto_draft_player(self, rng: random.Random | None = None) -> Player:
         """Auto-draft on captain timeout: Experienced -> Neither -> Tadpole among eligible players."""
-        if self.phase != PugPhase.DRAFT_PLAYER_PICK or self.active_team.captain_id is None:
+        if not self.can_draft_next_player() or self.active_team.captain_id is None:
             raise PugError("Player drafting is not active.")
         chooser = rng or random.Random()
         _, eligible = self.eligible_draft_players()
@@ -529,21 +602,42 @@ class PugSession:
         actor_id: int,
         tf2_class: TF2Class,
         *,
+        team_name: str | None = None,
         allow_captain_override: bool = False,
     ) -> PugPhase:
-        """Picked player chooses their class before the turn flips to the other captain."""
-        if self.phase != PugPhase.DRAFT_CLASS_PICK or self.pending_player_id is None:
+        """Drafted player (or overriding captain) chooses their class for their team."""
+        if (
+            self.phase not in (PugPhase.DRAFT_PLAYER_PICK, PugPhase.DRAFT_CLASS_PICK)
+            or not self.pending_class_picks
+        ):
             raise PugError("No player is currently picking a class.")
 
-        is_picked_player = actor_id == self.pending_player_id
-        is_override = (
-            allow_captain_override and actor_id == self.active_team.captain_id
-        )
+        resolved_team: str | None = None
+        if team_name is not None:
+            if team_name not in self.pending_class_picks:
+                raise PugError(f"No player is currently picking a class for {team_name}.")
+            resolved_team = team_name
+        else:
+            for tname, puid in self.pending_class_picks.items():
+                if actor_id == puid:
+                    resolved_team = tname
+                    break
+            if resolved_team is None and allow_captain_override:
+                for tname in self.pending_class_picks:
+                    if actor_id == self.team_by_name(tname).captain_id:
+                        resolved_team = tname
+                        break
+            if resolved_team is None:
+                raise PugError("Only the newly drafted player can choose their class.")
+
+        pending_uid = self.pending_class_picks[resolved_team]
+        team = self.team_by_name(resolved_team)
+        is_picked_player = actor_id == pending_uid
+        is_override = allow_captain_override and actor_id == team.captain_id
         if not (is_picked_player or is_override):
             raise PugError("Only the newly drafted player can choose their class.")
 
-        player = self.players[self.pending_player_id]
-        team = self.active_team
+        player = self.players[pending_uid]
         allowed, _ = self.eligible_classes_for(player, team, is_captain_pick=False)
         if tf2_class not in allowed:
             raise PugError(
@@ -551,23 +645,36 @@ class PugSession:
             )
 
         team.roster[tf2_class] = player
-        self.pending_player_id = None
-        return self._advance_after_class_picked()
+        self.pending_class_picks.pop(resolved_team, None)
+        self.pending_pick_indices.pop(resolved_team, None)
+        return self._sync_draft_state()
 
     def auto_pick_drafted_class(
-        self, rng: random.Random | None = None
+        self,
+        *,
+        team_name: str | None = None,
+        rng: random.Random | None = None,
     ) -> tuple[Player, TF2Class]:
         """Auto-pick a random legal class if both drafted player and captain override time out."""
-        if self.phase != PugPhase.DRAFT_CLASS_PICK or self.pending_player_id is None:
+        if (
+            self.phase not in (PugPhase.DRAFT_PLAYER_PICK, PugPhase.DRAFT_CLASS_PICK)
+            or not self.pending_class_picks
+        ):
             raise PugError("No player is currently picking a class.")
-        chooser = rng or random.Random()
-        player = self.players[self.pending_player_id]
-        allowed, _ = self.eligible_classes_for(
-            player, self.active_team, is_captain_pick=False
+        resolved_team = (
+            team_name
+            if team_name is not None
+            else next(iter(self.pending_class_picks.keys()))
         )
+        if resolved_team not in self.pending_class_picks:
+            raise PugError(f"No player is currently picking a class for {resolved_team}.")
+        chooser = rng or random.Random()
+        player = self.players[self.pending_class_picks[resolved_team]]
+        team = self.team_by_name(resolved_team)
+        allowed, _ = self.eligible_classes_for(player, team, is_captain_pick=False)
         chosen = chooser.choice(allowed)
         self.auto_picked_ids.add(player.user_id)
-        self.pick_drafted_class(player.user_id, chosen)
+        self.pick_drafted_class(player.user_id, chosen, team_name=resolved_team)
         return player, chosen
 
     # ------------------------------------------------------------------
@@ -652,8 +759,9 @@ class PugSession:
             idx = self.unpicked_ids.index(out_user_id)
             self.unpicked_ids[idx] = in_player.user_id
 
-        if self.pending_player_id == out_user_id:
-            self.pending_player_id = in_player.user_id
+        for tname, puid in list(self.pending_class_picks.items()):
+            if puid == out_user_id:
+                self.pending_class_picks[tname] = in_player.user_id
 
         for team in (self.blu, self.red):
             if team.captain_id == out_user_id:
