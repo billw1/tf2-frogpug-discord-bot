@@ -1,34 +1,156 @@
 # TF2 Highlander (9v9) PUG Discord Bot
 
-An Australian Team Fortress 2 Highlander PUG Discord bot built in Python (`discord.py` v2 + `aiohttp`) with automatic **`au.serveme.tf`** server booking, **Source RCON** server reuse & match-end detection, and Ozfortress/server role rules enforcement.
+An Australian Team Fortress 2 Highlander (9v9) PUG Discord bot built in Python (`discord.py` v2 + `aiohttp`) with automatic **`au.serveme.tf`** server booking, **Source RCON** server reuse, **`logs.tf`** match-end detection, voice channel & Discord Scheduled Event automation, and Ozfortress/server role rules enforcement.
+
+## PUG Lifecycle Flow
+
+```mermaid
+flowchart TD
+    Start(["Bot Ready or /pug setup"]) --> Queue
+
+    subgraph Q["1. Queue (0/18)"]
+        Queue["Players Join / Leave<br/>Live role sync, Lobby VC status & Scheduled Event at 6+"]
+        IdleCheck{"Idle or Offline ≥ 90m?<br/>(Immune if Online, in Lobby VC, or in TF2)"}
+        Nudge["Shared 'Still here' Nudge (10m grace)"]
+        Expire["Remove Expired Player"]
+        Queue --> IdleCheck
+        IdleCheck -- "Yes" --> Nudge
+        Nudge -- "Clicks 'Still here' or active" --> Queue
+        Nudge -- "Grace expires" --> Expire --> Queue
+    end
+
+    Queue -- "18/18 Players" --> ReadyUp
+
+    subgraph R["2. Ready-Up & Setup"]
+        ReadyUp["Ready-Up (3m)<br/>Pings all 18 players"]
+        ReadyCheck{"All 18 Ready?"}
+        DropUnready["Drop Unready / Declined Player(s)"]
+        ModeVote["Mode Vote (30s)<br/>Restricted vs Unrestricted<br/>(Early end on majority; ties → Unrestricted)"]
+        CapVol["Captain Volunteer (60s)<br/>Non-Tadpoles volunteer; random fill if under 2<br/>(Lower tier gets BLU 1st pick)"]
+        CapClass["Captain Class Pick (120s)<br/>Both captains pick any open class<br/>(Random auto-pick on timeout)"]
+
+        ReadyUp --> ReadyCheck
+        ReadyCheck -- "Not Ready or Timeout" --> DropUnready --> Queue
+        ReadyCheck -- "18/18 Ready" --> ModeVote --> CapVol --> CapClass
+    end
+
+    CapClass --> DraftLoop
+
+    subgraph D["3. Draft (Snake / Alternating)"]
+        DraftLoop["Captain Drafts Player (120s)<br/>Priority: Tadpoles (Restricted) → Prev Medics → Pool<br/>(Odd-Tadpole snake reset in Restricted)"]
+        ClassPick["Drafted Player Picks Class (45s)<br/>Tadpoles: no Demo/Sniper<br/>Restricted: class bans active if Tadpole on class<br/>(Opposite captain can draft in parallel)"]
+        CapOverride["Captain Class Override (45s)<br/>Auto-picks legal class if both time out"]
+        AutoClass["Auto-Assign Last Open Class"]
+        DraftDone{"All Players &<br/>Classes Assigned?"}
+
+        DraftLoop -- "1 class left on team" --> AutoClass --> DraftDone
+        DraftLoop -- "2+ classes left" --> ClassPick
+        ClassPick -- "45s Timeout" --> CapOverride --> DraftDone
+        ClassPick -- "Picked" --> DraftDone
+        DraftDone -- "No (auto-places final player)" --> DraftLoop
+    end
+
+    DraftDone -- "Yes" --> MapVote
+
+    subgraph M["4. Map Vote & Server Launch"]
+        MapVote["Map Vote (30s)<br/>AU HL map pool<br/>(Early end on majority; random tie-break)"]
+        ReuseCheck{"reuse_server = true &<br/>Active Reservation?"}
+        RconReuse["Reuse Server via RCON<br/>exec config + changelevel"]
+        BookFresh["Book Fresh Server<br/>via au.serveme.tf API"]
+        GoLive["Go Live<br/>Move Lobby VC → BLU / RED VCs<br/>Show Connect Button, STV/SDR & Optional DMs"]
+
+        MapVote --> ReuseCheck
+        ReuseCheck -- "Yes" --> RconReuse
+        RconReuse -- "RCON Fails" --> BookFresh
+        ReuseCheck -- "No" --> BookFresh
+        RconReuse -- "OK" --> GoLive
+        BookFresh --> GoLive
+    end
+
+    GoLive --> Monitor
+
+    subgraph L["5. Live Match & Cleanup"]
+        Monitor["Live Match Monitor<br/>RCON sets logstf_title & tournament config<br/>Polls SDR info, logs.tf, serveme.tf & RCON status"]
+        EndTrigger{"Match End Triggered?"}
+        Finish["Finish PUG<br/>Save Medics to data/history.json<br/>Return BLU/RED VC → Lobby VC<br/>Archive Finished Embed + logs.tf URL<br/>Release server if reuse_server = false or End Server"]
+
+        Monitor --> EndTrigger
+        EndTrigger -- "logs.tf match log uploaded<br/>Reservation expired<br/>Server empty after grace<br/>Host clicks End PUG / End Server" --> Finish
+    end
+
+    Finish -- "Auto-reopen Fresh Queue" --> Queue
+```
 
 ## Features
 
-- **Always-On Self-Starting Queue (`0/18`):** Configure `PUG_CHANNEL_ID` (or run `/pug setup`) and players can add up anytime without an admin starting it.
-- **CS:GO-Style Ready-Up (3m):** Pings all 18 players; drops unready players and reopens slots on timeout.
-- **Mode Vote (30s):** Players vote **🔒 Restricted** vs **🔓 Unrestricted** right after Ready-Up (ties default to **Unrestricted**).
-- **Captain Volunteer (1m) + Random Fallback:** Up to 2 volunteers, random fill if fewer than 2 volunteer.
-- **`XYXYXY` Draft with Per-Pick Class Selection:**
-  - Captains pick their classes first (in Restricted mode, captains cannot pick classes they are banned from).
-  - After each draft pick, the drafted player chooses their class from their team's open Highlander classes before the other captain picks (45s timer with captain override on timeout).
-  - **Tadpole Rules:** Tadpoles cannot pick **Demoman** or **Sniper** in *both* Restricted and Unrestricted PUGs (unless mod override is enabled).
-  - **Restricted Class Bans (`⛔<class>`):** Drafted non-Tadpoles cannot pick classes they are banned from if a Tadpole is currently playing that class.
-  - **Pick Priority:** In Restricted PUGs, all **Tadpoles** are picked first; in both modes, **previous-map Medics** are picked next (with Med Immunity persisted in `data/history.json`).
-- **Map Vote (30s):** AU HL map pool (`cp_steel_f12`, `koth_ashville_final1`, `koth_cascade_rc1a`, `koth_product_final`, `koth_proot_b6c-alt2`, `pl_swiftwater_final1`, `pl_upward_f12`, `pl_vigil_rc10`).
-- **`au.serveme.tf` Booking + RCON Reuse + Auto Match-End Detection:**
-  - Auto-selects `ozfortress_hl_koth` (`koth_*`) or `ozfortress_hl_stopwatch` (`pl_*`/`cp_*`).
-  - DMs the `connect` string to all 18 players (plus an ephemeral **Get Connect String** button in-channel).
-  - Moves players in Lobby VC → BLU / RED VCs on live, and back to Lobby VC when the match ends.
-  - Polls RCON `status` to automatically detect when players leave after the match, keeps the server alive for reuse via RCON (`exec` + `changelevel`) on the next PUG, and reopens the queue automatically.
+- **Always-On Self-Starting Queue (`0/18`):** Configure `pug_channel_id` in `settings.toml` (or run `/pug setup`) so players can join anytime without a host starting a session. Stale in-progress messages are cleaned up on startup while archived finished match embeds are preserved.
+  - **Presence-Aware Queue Expiry:** Players who are green **Online**, in the **Lobby VC**, or playing **Team Fortress 2** are immune to expiry. Idle/offline players receive a shared **"Still here"** nudge after `90m` (`queue_expire = 5400`) and are removed after a `10m` grace period (`queue_nudge_grace = 600`) if they don't respond.
+  - **Live Role & Nickname Sync:** Changes to Discord roles (`Tadpole`, `Experienced`, `⛔<class>`) and nicknames sync live during queue and draft.
+  - **Lobby VC Status & Live Discord Scheduled Events:** Displays the current queue count and PUG phase in the Lobby VC status subtitle (restoring it if Discord clears it when the VC empties) and automatically manages a live Discord Scheduled Event once the queue reaches `live_event_min_players` (default `6`).
+- **CS:GO-Style Ready-Up (3m):** Pings all 18 players with **Ready** / **Not Ready** buttons. Declining immediately drops that player and reopens the queue; timing out drops all unready players while keeping ready players queued.
+- **Mode Vote (30s):** Players vote **🔒 Restricted** vs **🔓 Unrestricted** right after Ready-Up. Ends early on strict majority or full vote; ties default to **Unrestricted**.
+- **Captain Volunteer (1m) + Random Fallback:** Up to 2 non-Tadpole volunteers (Tadpoles cannot volunteer and are only chosen if no non-Tadpoles remain). The lower-tier captain (`Tadpole < Neither < Experienced`) gets **BLU** (first pick); equal tiers are randomized.
+- **Snake / Alternating Draft with Cross-Team Overlap:**
+  - **Configurable Order:** Defaults to **Snake** (`A B B A A B B A ...`) via `draft_order = "snake"` (or `"alternating"` for `A B A B ...`), displayed with a visual pick-order progress bar. In **Restricted** snake drafts with an odd number of Tadpoles, the team taking the extra Tadpole restarts the snake for the remaining players.
+  - **Captain Class Pick (120s):** Both captains pick their classes first (captains are not subject to `⛔<class>` bans; random legal auto-pick on timeout).
+  - **Overlapped Draft & Class Selection:** While one team's drafted player chooses their class (`45s` timer → `45s` Captain Override → random legal auto-pick), the opposite captain can already draft their next player (`120s` timer → auto-draft prioritizing `Experienced → Neither → Tadpole`). Drafting pauses only if the next picking team still has its own pending class pick, or in Restricted mode while a Tadpole is still selecting their class after all Tadpoles are drafted. Single remaining classes and the final unpicked player are assigned automatically.
+  - **Tadpole Rules:** Tadpoles cannot pick **Demoman** or **Sniper** in *both* Restricted and Unrestricted PUGs (unless a host runs `/pug start allow_tadpole_demo_sniper:true`).
+  - **Restricted Class Bans (`⛔<class>`):** In Restricted mode, drafted non-Tadpoles cannot pick classes they are banned from if a Tadpole is currently playing that class on either team. Captains see `⭐` (strong open class) and `⛔` (active Tadpole ban) hints while drafting.
+  - **Pick Priority:** In Restricted PUGs, all **Tadpoles** are drafted first; in both modes, **previous-map Medics** (`🛡️ Med Priority`, persisted in `data/history.json`) are drafted next.
+- **Map Vote (30s):** AU HL map pool (`cp_steel_f12`, `koth_ashville_final1`, `koth_cascade_rc1a`, `koth_product_final`, `koth_proot_b6c-alt2`, `pl_swiftwater_final1`, `pl_upward_f12`, `pl_vigil_rc10`). Ends early on majority or full vote with random tie-breaking.
+- **`au.serveme.tf` Booking, SDR/STV, RCON Reuse & `logs.tf` Match-End Detection:**
+  - Auto-selects `ozfortress_hl_koth` (`koth_*`) or `ozfortress_hl_stopwatch` (`pl_*`/`cp_*`), optional server name preference (`preferred_server_prefix`), and `tournament_readymode`.
+  - Provides an ephemeral **Connect** button (with both **Direct** and Valve **SDR** connect strings once booted), optional participant DMs (`dm_connect = true`, disabled by default), and public **STV** / **STV (SDR)** links on the Live embed.
+  - Moves players from Lobby VC → BLU / RED VCs on live, and returns BLU / RED VC players back to Lobby VC when the match ends.
+  - Applies a unique `logstf_title` via RCON and automatically detects match completion via:
+    1. **`logs.tf` API** (primary — detects match finish even if players stay on the server and posts the `logs.tf` link in the archived **🏁 Finished** embed),
+    2. **`au.serveme.tf` reservation expiry**, and
+    3. **RCON `status` empty-server fallback** after the start grace period.
+  - Keeps the server alive between PUGs for RCON reuse (`exec` + `changelevel`) when `reuse_server = true`, or releases it automatically when `reuse_server = false`, then immediately reopens the queue.
+- **Custom TF2 Class Emojis:** Enable `class_emoji_mode = true` in `settings.toml` to render custom server emojis (`:scout:`, `:soldier:`, `:pyro:`, `:demo:`, `:heavy:`, `:engi:`, `:medic:`, `:sniper:`, `:spy:`) in rosters, draft hints, and dropdowns.
+
+## Slash Commands & Roles
+
+### Slash Commands
+
+| Command | Access | Description |
+| --- | --- | --- |
+| `/pug setup` | Pug Hosts / Admin | Bind the current channel for self-starting PUGs and open a queue |
+| `/pug start [allow_tadpole_demo_sniper]` | Pug Hosts / Admin | Open a new queue (optionally allowing Tadpoles to play Demo/Sniper) |
+| `/pug cancel` | Pug Hosts / Admin | Cancel the active PUG (reopens a fresh queue in self-starting channels) |
+| `/pug end` | Pug Hosts / Admin | End the live PUG, return VC players, save Medics, and reopen queue |
+| `/pug end_server` | Pug Hosts / Admin | Release the active `au.serveme.tf` reservation (and end any live PUG) |
+| `/pug sub <out_player> <in_player>` | Pug Hosts / Admin | Substitute a player in the pool, roster, or live match |
+| `/pug force_class <player> <tf2_class>` | Pug Hosts / Admin | Assign or swap a drafted player's TF2 class |
+| `/pug history` | Everyone | Show players with Med Priority / Immunity for the next map |
+| `/pug sim_fill` | Pug Hosts / Admin | Fill remaining queue slots with simulated players (`dev_mode = true` only) |
+
+### Discord Roles
+
+Role names and prefixes are configurable under `[roles]` in `settings.toml`:
+
+| Role (default) | Purpose |
+| --- | --- |
+| `Tadpole` | Cannot volunteer as captain; blocked from Demo/Sniper; drafted first in Restricted mode; activates matching `⛔<class>` bans |
+| `Experienced` | Higher captain tier (lower tier gets BLU first pick) and auto-draft fallback priority |
+| `Pug Hosts` | Can use host slash commands and **End PUG** / **End Server** buttons (in addition to Administrators) |
+| `⛔<class>` | Restricted-mode class ban when a Tadpole plays that class (e.g., `⛔scout`, `⛔demo`, `⛔sniper`; supports aliases like `solly`, `engie`, `med`) |
 
 ## Setup
+
+**Requirements:** Python **3.11+**
 
 ### 1. Create the Discord Bot
 1. Go to the [Discord Developer Portal](https://discord.com/developers/applications) → **New Application** → **Bot**.
 2. Copy the **Bot Token**.
-3. Enable **Server Members Intent** under *Privileged Gateway Intents* (needed to read `Tadpole` and `⛔<class>` roles).
+3. Under **Privileged Gateway Intents**, enable:
+   - **Server Members Intent** (required to read `Tadpole`, `Experienced`, `Pug Hosts`, and `⛔<class>` roles and sync role updates).
+   - **Presence Intent** (required to detect green Online status and Team Fortress 2 activity for queue expiry immunity).
 4. Under **OAuth2 → URL Generator**, select `bot` and `applications.commands`, and grant:
-   - `Send Messages`, `Embed Links`, `Read Message History`, and `Move Members` (for VC auto-move).
+   - `Send Messages`, `Embed Links`, `Read Message History`
+   - `Move Members` (for Lobby ↔ BLU/RED VC auto-move)
+   - `Manage Channels` / `Set Voice Channel Status` (for live Lobby VC status subtitles)
+   - `Manage Events` / `Create Events` (for auto-managed live Discord Scheduled Events)
 5. Invite the bot to your server.
 
 ### 2. Get your `au.serveme.tf` API Key
@@ -36,6 +158,17 @@ An Australian Team Fortress 2 Highlander PUG Discord bot built in Python (`disco
 2. Open your account settings and copy your AU region API key.
 
 ### 3. Install & Configure
+
+**Linux / macOS:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+cp .env.example .env
+cp settings.example.toml settings.toml
+```
+
+**Windows (PowerShell):**
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -43,17 +176,19 @@ pip install -e ".[dev]"
 Copy-Item .env.example .env
 Copy-Item settings.example.toml settings.toml
 ```
-- Put your secrets (`DISCORD_TOKEN`, `SERVEME_API_KEY`) in `.env`.
-- Put all non-secret settings (channel IDs, role names, timers, map pool, `team_size`, `dev_mode`) in `settings.toml`.
 
-> **Tip for testing:** Set `team_size = 2` and `dev_mode = true` in `settings.toml` to test the entire flow solo with `/pug sim_fill`.
+- Put your secrets (`DISCORD_TOKEN`, `SERVEME_API_KEY`) in `.env`.
+- Put all non-secret settings (channel IDs, role names, timers, `draft_order`, map pool, `reuse_server`, `dm_connect`, `live_event_min_players`, `class_emoji_mode`, `team_size`, `dev_mode`, `mock_serveme`) in `settings.toml`.
+
+> **Tip for solo testing:** Set `team_size = 2`, `dev_mode = true`, and `mock_serveme = true` in `settings.toml` to test the entire PUG flow solo with `/pug sim_fill` without booking a real `au.serveme.tf` server.
 
 ### 4. Run the Bot
-```powershell
+```bash
 python -m tf2_pug_bot.main
 ```
+*(or `tf2-hl-pug-bot` when the virtual environment is active)*
 
 ### 5. Run Tests
-```powershell
+```bash
 pytest -v
 ```
