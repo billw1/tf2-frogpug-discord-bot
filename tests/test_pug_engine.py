@@ -324,8 +324,12 @@ def test_map_vote_and_tie_break() -> None:
     assert session.selected_map in {"pl_upward_f12", "koth_product_final"}
 
 
-def test_map_vote_ends_early_on_strict_majority() -> None:
-    session = PugSession(team_size=2)
+def test_weighted_map_vote_waits_for_all_players_and_applies_recency_decay() -> None:
+    session = PugSession(
+        team_size=2,
+        recent_maps=("pl_upward_f12", "koth_product_final"),
+        map_vote_recency_weights=(0.5, 0.75),
+    )
     players = _make_players(4)
     _advance_to_mode_vote(session, players)
     session.finalize_mode_vote()
@@ -339,22 +343,71 @@ def test_map_vote_ends_early_on_strict_majority() -> None:
     session.pick_drafted_class(3, TF2Class.MEDIC)
     assert session.pending_player_id == 4
     session.pick_drafted_class(4, TF2Class.MEDIC)
+    assert session.phase == PugPhase.MAP_VOTE
 
+    # 3 out of 4 votes on the same map must NOT end early because player 4's vote still changes odds
     session.cast_map_vote(1, "pl_upward_f12")
     session.cast_map_vote(2, "pl_upward_f12")
-    # 3 out of 4 is strict majority -> transitions immediately without waiting for player 4
     phase = session.cast_map_vote(3, "pl_upward_f12")
+    assert phase == PugPhase.MAP_VOTE
+
+    # Check soft decay: upward (last game) = 0.5x, product (2 games ago) = 0.75x, vigil (fresh) = 1.0x
+    by_name = {e.map_name: e for e in session.map_vote_breakdown()}
+    assert by_name["pl_upward_f12"].multiplier == pytest.approx(0.5)
+    assert by_name["pl_upward_f12"].recent_games_ago == 1
+    assert by_name["koth_product_final"].multiplier == pytest.approx(0.75)
+    assert by_name["koth_product_final"].recent_games_ago == 2
+    assert by_name["pl_vigil_rc10"].multiplier == pytest.approx(1.0)
+    assert by_name["pl_vigil_rc10"].recent_games_ago is None
+
+    # Player 4 votes fresh map pl_vigil_rc10 -> upward weight = 3*0.5 = 1.5 (60%), vigil = 1*1.0 = 1.0 (40%)
+    phase = session.cast_map_vote(4, "pl_vigil_rc10", rng=random.Random(1))
     assert phase == PugPhase.BOOKING
-    assert session.selected_map == "pl_upward_f12"
+    assert session.map_vote_result is not None
+    res_by_name = {e.map_name: e for e in session.map_vote_result.entries}
+    assert res_by_name["pl_upward_f12"].weight == pytest.approx(1.5)
+    assert res_by_name["pl_upward_f12"].probability == pytest.approx(0.6)
+    assert res_by_name["pl_vigil_rc10"].weight == pytest.approx(1.0)
+    assert res_by_name["pl_vigil_rc10"].probability == pytest.approx(0.4)
+    assert session.selected_map in {"pl_upward_f12", "pl_vigil_rc10"}
+
+
+def test_weighted_map_vote_zero_votes_timeout_respects_recency_decay() -> None:
+    session = PugSession(
+        team_size=1,
+        map_pool=("pl_upward_f12", "koth_product_final", "pl_vigil_rc10"),
+        recent_maps=("pl_upward_f11", "koth_product_final"),
+        map_vote_recency_weights=(0.5, 0.75),
+    )
+    session.phase = PugPhase.MAP_VOTE
+    breakdown = {e.map_name: e for e in session.map_vote_breakdown()}
+    # pl_upward_f11 matches pl_upward_f12 via canonical base name -> 0.5x
+    total = 0.5 + 0.75 + 1.0
+    assert breakdown["pl_upward_f12"].probability == pytest.approx(0.5 / total)
+    assert breakdown["koth_product_final"].probability == pytest.approx(0.75 / total)
+    assert breakdown["pl_vigil_rc10"].probability == pytest.approx(1.0 / total)
+
+    winner = session.finalize_map_vote(rng=random.Random(42))
+    assert winner in session.map_pool
+    assert session.phase == PugPhase.BOOKING
+    assert session.map_vote_result is not None
+    assert session.map_vote_result.winner == winner
 
 
 def test_history_store_roundtrip(tmp_path: Path) -> None:
     store = PugHistoryStore(tmp_path / "history.json")
     assert store.get_prev_med_ids(12345) == set()
+    assert store.get_recent_maps(12345) == []
 
     store.set_prev_med_ids(12345, [10, 20, 10])
+    store.record_played_map(12345, "koth_product_final")
+    store.record_played_map(12345, "pl_upward_f12")
+    # Updating med IDs again must NOT clobber recent maps
+    store.set_prev_med_ids(12345, [30])
+
     reloaded = PugHistoryStore(tmp_path / "history.json")
-    assert reloaded.get_prev_med_ids(12345) == {10, 20}
+    assert reloaded.get_prev_med_ids(12345) == {30}
+    assert reloaded.get_recent_maps(12345) == ["pl_upward_f12", "koth_product_final"]
 
 
 def test_decline_ready_removes_player_and_reopens_queue() -> None:

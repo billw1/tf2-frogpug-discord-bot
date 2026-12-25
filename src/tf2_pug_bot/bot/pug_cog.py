@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import random
 import time
@@ -15,10 +16,20 @@ from discord.ext import commands
 from tf2_pug_bot.bot.embeds import (
     build_finished_embed,
     build_pug_embed,
+    format_multiplier_tag,
     resolve_class_emojis,
 )
 from tf2_pug_bot.bot.events import LiveEventManager
-from tf2_pug_bot.bot.views import QueueNudgeView, build_view_for_phase
+from tf2_pug_bot.bot.map_cards import (
+    MapThumbnailStore,
+    render_map_vote_grid_strips,
+    render_map_vote_result_banner,
+)
+from tf2_pug_bot.bot.views import (
+    MapVoteGridLayoutView,
+    QueueNudgeView,
+    build_view_for_phase,
+)
 from tf2_pug_bot.bot.voice import (
     format_vc_status,
     move_teams_to_vc,
@@ -153,7 +164,11 @@ class ChannelPugState:
     captain_override_unlocked: bool = False
     reused_server: bool = False
     view_phase: PugPhase | None = None
-    current_view: discord.ui.View | None = None
+    current_view: discord.ui.View | discord.ui.LayoutView | None = None
+    message_is_v2: bool = False
+    message_has_attachments: bool = False
+    v2_grid_filenames: list[str] = field(default_factory=list)
+    result_banner_attached: bool = False
     queue_last_active: dict[int, float] = field(default_factory=dict)
     queue_nudge_deadlines: dict[int, int] = field(default_factory=dict)
     pending_expired_names: list[str] = field(default_factory=list)
@@ -187,6 +202,11 @@ class PugCog(commands.Cog):
         self.rcon = rcon
         self.history = history
         self.logstf = logstf or LogsTfClient()
+        self.map_thumbnails = MapThumbnailStore(
+            thumbnails_dir=config.map_thumbnails_dir,
+            cache_dir=config.map_thumbnail_cache_dir,
+            url_map=config.map_thumbnails,
+        )
         self.channels: dict[int, ChannelPugState] = {}
         self.active_servers: dict[int, ServerInfo] = {}
         self.match_counters: dict[int, int] = {}
@@ -461,11 +481,19 @@ class PugCog(commands.Cog):
             draft_order = DraftOrder.SNAKE
 
         prev_meds = frozenset(self.history.get_prev_med_ids(channel.guild.id))
+        raw_recent_maps = self.history.get_recent_maps(channel.guild.id)
+        recent_maps = (
+            tuple(raw_recent_maps)
+            if isinstance(raw_recent_maps, (list, tuple))
+            else ()
+        )
         session = PugSession(
             team_size=self.config.team_size,
             draft_order=draft_order,
             map_pool=self.config.map_pool,
             prev_med_ids=prev_meds,
+            recent_maps=recent_maps,
+            map_vote_recency_weights=self.config.map_vote_recency_weights,
             allow_tadpole_demo_sniper=allow_tadpole_demo_sniper,
         )
         state = ChannelPugState(session=session)
@@ -489,6 +517,56 @@ class PugCog(commands.Cog):
         self._schedule_queue_expiry(channel, state)
         return state
 
+    async def _build_map_grid_files(
+        self, session: PugSession
+    ) -> tuple[list[str], list[discord.File]]:
+        """Render Option A 2x2 landscape PNG strips without blocking the event loop."""
+        entries = session.map_vote_breakdown()
+        images = {}
+        for entry in entries:
+            images[entry.map_name] = await self.map_thumbnails.resolve_image(
+                entry.map_name
+            )
+        strip_bytes_list = await asyncio.to_thread(
+            render_map_vote_grid_strips,
+            entries,
+            images,
+            total_voters=len(session.map_votes),
+            max_voters=session.max_players,
+        )
+        filenames: list[str] = []
+        files: list[discord.File] = []
+        for idx, png_bytes in enumerate(strip_bytes_list):
+            fname = f"map_vote_{idx}.png"
+            filenames.append(fname)
+            files.append(discord.File(io.BytesIO(png_bytes), filename=fname))
+        return filenames, files
+
+    async def _build_map_result_banner_file(
+        self, session: PugSession, *, filename: str = "map_vote_result.png"
+    ) -> discord.File | None:
+        """Render the compact winning-map + roll-marker banner for BOOKING and LIVE."""
+        result = session.map_vote_result
+        if result is None:
+            return None
+        winner_img = await self.map_thumbnails.resolve_image(result.winner)
+        png_bytes = await asyncio.to_thread(
+            render_map_vote_result_banner, result, winner_img
+        )
+        return discord.File(io.BytesIO(png_bytes), filename=filename)
+
+    async def _delete_message_safely(self, state: ChannelPugState) -> None:
+        if state.message is not None:
+            try:
+                await state.message.delete()
+            except discord.HTTPException:
+                pass
+            state.message = None
+        state.message_is_v2 = False
+        state.message_has_attachments = False
+        state.v2_grid_filenames.clear()
+        state.result_banner_attached = False
+
     async def _refresh_message(
         self,
         channel: discord.TextChannel,
@@ -498,6 +576,96 @@ class PugCog(commands.Cog):
         keep_view: bool = False,
     ) -> None:
         class_emojis = resolve_class_emojis(channel.guild, self.config)
+
+        # Weighted Map Vote: full-width 2x2 Pillow map-card strips inside a Components V2 Container
+        if state.session.phase == PugPhase.MAP_VOTE:
+            can_edit_grid = state.message is not None and state.message_is_v2
+            grid_files: list[discord.File] = []
+            if can_edit_grid and keep_view and state.v2_grid_filenames:
+                grid_filenames = list(state.v2_grid_filenames)
+            else:
+                grid_filenames, grid_files = await self._build_map_grid_files(
+                    state.session
+                )
+
+            grid_view = MapVoteGridLayoutView(
+                self,
+                channel.id,
+                state.session,
+                grid_attachments=grid_filenames,
+                deadline_ts=state.deadline_ts,
+                total_seconds=state.phase_total_seconds,
+                status_note=status_note,
+                class_emojis=class_emojis,
+            )
+            state.view_phase = state.session.phase
+            state.current_view = grid_view
+
+            if can_edit_grid and state.message is not None:
+                try:
+                    if keep_view and not grid_files:
+                        await state.message.edit(view=grid_view)
+                    else:
+                        await state.message.edit(
+                            view=grid_view, attachments=grid_files
+                        )
+                        state.message_has_attachments = bool(grid_files)
+                        state.v2_grid_filenames = list(grid_filenames)
+                    await self._sync_vc_status(channel.guild, state.session)
+                    await self.live_events.sync(
+                        channel.guild, channel.name, state.session
+                    )
+                    return
+                except discord.HTTPException as exc:
+                    logger.warning(
+                        "Failed to edit map vote message, sending new one: %s",
+                        exc,
+                    )
+                    if not grid_files:
+                        grid_filenames, grid_files = await self._build_map_grid_files(
+                            state.session
+                        )
+                        grid_view = MapVoteGridLayoutView(
+                            self,
+                            channel.id,
+                            state.session,
+                            grid_attachments=grid_filenames,
+                            deadline_ts=state.deadline_ts,
+                            total_seconds=state.phase_total_seconds,
+                            status_note=status_note,
+                            class_emojis=class_emojis,
+                        )
+                        state.current_view = grid_view
+
+            if state.message is not None:
+                await self._delete_message_safely(state)
+
+            state.message = await channel.send(view=grid_view, files=grid_files)
+            state.message_is_v2 = True
+            state.message_has_attachments = bool(grid_files)
+            state.v2_grid_filenames = list(grid_filenames)
+            await self._sync_vc_status(channel.guild, state.session)
+            await self.live_events.sync(channel.guild, channel.name, state.session)
+            return
+
+        # Leaving a Components V2 message for a standard embed phase requires a fresh message
+        if state.message_is_v2:
+            await self._delete_message_safely(state)
+
+        # Show compact winning-map + roll-marker result banner on BOOKING and LIVE embeds
+        want_result_banner = (
+            state.session.phase in (PugPhase.BOOKING, PugPhase.LIVE)
+            and state.session.map_vote_result is not None
+        )
+        grid_filename: str | None = None
+        grid_file: discord.File | None = None
+        if want_result_banner:
+            grid_filename = "map_vote_result.png"
+            if not (state.message is not None and state.result_banner_attached):
+                grid_file = await self._build_map_result_banner_file(
+                    state.session, filename=grid_filename
+                )
+
         embed = build_pug_embed(
             state.session,
             deadline_ts=state.deadline_ts,
@@ -507,6 +675,7 @@ class PugCog(commands.Cog):
             reused_server=state.reused_server,
             dm_connect=self.config.dm_connect,
             class_emojis=class_emojis,
+            map_grid_attachment=grid_filename,
         )
         # Timer-only updates edit just the embed so open dropdowns/buttons are never disturbed
         if keep_view and state.message is not None:
@@ -529,6 +698,7 @@ class PugCog(commands.Cog):
             state.session.phase in static_phases
             and state.view_phase == state.session.phase
             and state.current_view is not None
+            and isinstance(state.current_view, discord.ui.View)
         ):
             view = state.current_view
         else:
@@ -540,13 +710,45 @@ class PugCog(commands.Cog):
 
         if state.message is not None:
             try:
-                await state.message.edit(content=None, embed=embed, view=view)
+                if grid_file is not None:
+                    await state.message.edit(
+                        content=None,
+                        embed=embed,
+                        view=view,
+                        attachments=[grid_file],
+                    )
+                    state.message_has_attachments = True
+                    state.result_banner_attached = want_result_banner
+                elif state.message_has_attachments and not want_result_banner:
+                    await state.message.edit(
+                        content=None,
+                        embed=embed,
+                        view=view,
+                        attachments=[],
+                    )
+                    state.message_has_attachments = False
+                    state.result_banner_attached = False
+                else:
+                    await state.message.edit(content=None, embed=embed, view=view)
                 await self._sync_vc_status(channel.guild, state.session)
                 await self.live_events.sync(channel.guild, channel.name, state.session)
                 return
             except discord.HTTPException as exc:
                 logger.warning("Failed to edit PUG message, sending new one: %s", exc)
-        state.message = await channel.send(embed=embed, view=view)
+                if want_result_banner and grid_file is None:
+                    grid_file = await self._build_map_result_banner_file(
+                        state.session, filename="map_vote_result.png"
+                    )
+
+        if grid_file is not None:
+            state.message = await channel.send(embed=embed, view=view, file=grid_file)
+            state.message_has_attachments = True
+            state.result_banner_attached = want_result_banner
+        else:
+            state.message = await channel.send(embed=embed, view=view)
+            state.message_has_attachments = False
+            state.result_banner_attached = False
+        state.message_is_v2 = False
         await self._sync_vc_status(channel.guild, state.session)
         await self.live_events.sync(channel.guild, channel.name, state.session)
 
@@ -1419,11 +1621,20 @@ class PugCog(commands.Cog):
                                 acted = True
 
                 elif session.phase == PugPhase.MAP_VOTE:
-                    # Spread sim votes across up to 4 maps so none hits majority before you vote
-                    spread = min(4, len(session.map_pool))
+                    # Spread sim votes across up to 4 votable maps while waiting for human voters
+                    votable = [
+                        m
+                        for m in session.map_pool
+                        if session.map_recency_info(m)[0] > 0.0
+                    ]
+                    spread = min(4, len(votable))
                     for idx, uid in enumerate(sim_ids):
-                        if uid not in session.map_votes and session.phase == PugPhase.MAP_VOTE:
-                            session.cast_map_vote(uid, session.map_pool[idx % spread])
+                        if (
+                            spread > 0
+                            and uid not in session.map_votes
+                            and session.phase == PugPhase.MAP_VOTE
+                        ):
+                            session.cast_map_vote(uid, votable[idx % spread])
                             acted = True
 
                 if not acted:
@@ -1566,6 +1777,10 @@ class PugCog(commands.Cog):
 
             meds = state.session.medic_user_ids()
             self.history.set_prev_med_ids(channel.guild.id, meds)
+            if state.session.selected_map:
+                self.history.record_played_map(
+                    channel.guild.id, state.session.selected_map
+                )
 
             # Release server immediately when reuse_server is disabled
             if not self.config.reuse_server:
@@ -1591,9 +1806,19 @@ class PugCog(commands.Cog):
             )
             if state.message is not None:
                 try:
-                    await state.message.edit(
-                        content=None, embed=finished_embed, view=None
-                    )
+                    if state.message_has_attachments:
+                        await state.message.edit(
+                            content=None,
+                            embed=finished_embed,
+                            view=None,
+                            attachments=[],
+                        )
+                        state.message_has_attachments = False
+                        state.result_banner_attached = False
+                    else:
+                        await state.message.edit(
+                            content=None, embed=finished_embed, view=None
+                        )
                 except discord.HTTPException:
                     await channel.send(embed=finished_embed)
             else:
@@ -2253,24 +2478,44 @@ class PugCog(commands.Cog):
         )
 
     @pug_group.command(
-        name="history", description="Show players with Med Priority/Immunity for next map"
+        name="history",
+        description="Show previous-map Medics and recent maps with recency decay weights",
     )
     async def cmd_history(self, interaction: discord.Interaction) -> None:
         if interaction.guild is None:
             return
         meds = self.history.get_prev_med_ids(interaction.guild.id)
-        if not meds:
-            await interaction.response.send_message(
-                "No previous-map Medics recorded yet.", ephemeral=True
+        recent_maps = self.history.get_recent_maps(interaction.guild.id)
+        if not isinstance(recent_maps, (list, tuple)):
+            recent_maps = []
+
+        lines: list[str] = []
+        if meds:
+            mentions = ", ".join(
+                f"<@{uid}>" if uid > 0 else f"Sim#{abs(uid)}" for uid in meds
             )
-            return
-        mentions = ", ".join(
-            f"<@{uid}>" if uid > 0 else f"Sim#{abs(uid)}" for uid in meds
-        )
-        await interaction.response.send_message(
-            f"🛡️ **Previous-Map Medics (Med Priority & Immunity):** {mentions}",
-            ephemeral=True,
-        )
+            lines.append(
+                f"🛡️ **Previous-Map Medics (Med Priority & Immunity):** {mentions}"
+            )
+        else:
+            lines.append("🛡️ **Previous-Map Medics:** None recorded yet.")
+
+        if recent_maps:
+            decay_weights = self.config.map_vote_recency_weights
+            map_lines = []
+            for idx, m in enumerate(recent_maps[:5]):
+                mult = decay_weights[idx] if idx < len(decay_weights) else 1.0
+                weight_note = (
+                    f" (`{format_multiplier_tag(mult)}` next vote)"
+                    if mult < 1.0
+                    else " (`1x`)"
+                )
+                map_lines.append(f"{idx + 1}. `{m}`{weight_note}")
+            lines.append("🗺️ **Recent Maps (most recent first):**\n" + "\n".join(map_lines))
+        else:
+            lines.append("🗺️ **Recent Maps:** None recorded yet.")
+
+        await interaction.response.send_message("\n\n".join(lines), ephemeral=True)
 
     @pug_group.command(
         name="sim_fill",

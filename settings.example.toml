@@ -23,6 +23,9 @@ class_ban_prefix = "⛔"
 team_size = 9
 # "snake" (A B B A A B B A ...) or "alternating" (A B A B ...)
 draft_order = "snake"
+# Soft recency decay multipliers for recently played maps (most recent first).
+# Default [0.5, 0.75] = last map 0.50x, 2 games ago 0.75x, older/unplayed 1.00x.
+map_vote_recency_weights = [0.5, 0.75]
 maps = [
     "cp_steel_f12",
     "koth_ashville_final1",
@@ -76,3 +79,14 @@ mock_serveme = false
 # true = render custom server TF2 class emojis (:scout:, :soldier:, :pyro:, :demo:,
 # :heavy:, :engi:, :medic:, :sniper:, :spy:) instead of text class names
 class_emoji_mode = false
+
+[maps]
+# Optional local folder for custom map screenshots (matched by full name or base name, e.g. pl_upward.png)
+thumbnails_dir = "assets/maps"
+
+[maps.thumbnails]
+# Optional thumbnail URLs keyed by base map name or exact map name.
+# Local files in thumbnails_dir take priority over URLs; URLs are cached locally on disk
+# and fall back to stylized generated cards if unreachable.
+# pl_upward = "https://example.com/pl_upward.jpg"
+# koth_product = "https://example.com/koth_product.jpg"

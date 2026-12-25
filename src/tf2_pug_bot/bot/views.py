@@ -6,9 +6,20 @@ from typing import TYPE_CHECKING, Mapping
 
 import discord
 
-from tf2_pug_bot.bot.embeds import format_draft_class_hints
+from tf2_pug_bot.bot.embeds import (
+    _class_label,
+    _mode_badge,
+    format_draft_class_hints,
+    format_timer_bar,
+)
 from tf2_pug_bot.pug.engine import PugSession
-from tf2_pug_bot.pug.models import PugMode, PugPhase, TF2Class
+from tf2_pug_bot.pug.models import (
+    PugMode,
+    PugPhase,
+    Team,
+    TF2Class,
+    canonical_map_key,
+)
 
 if TYPE_CHECKING:
     from tf2_pug_bot.bot.pug_cog import PugCog
@@ -327,13 +338,91 @@ class DraftView(discord.ui.View):
                 )
 
 
+def _format_compact_team_line(
+    team: Team,
+    session: PugSession,
+    *,
+    class_emojis: Mapping[TF2Class, str] | None = None,
+) -> str:
+    """Format only assigned classes for a compact single-line team roster in V2 headers."""
+    parts: list[str] = []
+    for cls in TF2Class:
+        player = team.roster.get(cls)
+        if player is None:
+            continue
+        cls_label = _class_label(cls, class_emojis)
+        name = f"<@{player.user_id}>" if player.user_id > 0 else player.display_name
+        cap = " 👑" if player.user_id == team.captain_id else ""
+        parts.append(f"{cls_label}: {name}{cap}")
+    return " · ".join(parts)
+
+
+def _build_map_vote_header_text(
+    session: PugSession,
+    *,
+    deadline_ts: int | None = None,
+    total_seconds: int | None = None,
+    status_note: str | None = None,
+    class_emojis: Mapping[TF2Class, str] | None = None,
+) -> str:
+    timer = format_timer_bar(deadline_ts, total_seconds)
+    voted_count = len(session.map_votes)
+
+    lines = [f"## Map Vote — {_mode_badge(session.mode)}"]
+    if timer:
+        lines.append(timer)
+    lines.append(
+        f"**{voted_count}/{session.max_players}** voted · Weighted draw "
+        "(each vote adds odds; recent maps have reduced weight)"
+    )
+    if status_note:
+        lines.append(f"*{status_note}*")
+
+    blu_line = _format_compact_team_line(
+        session.blu, session, class_emojis=class_emojis
+    )
+    red_line = _format_compact_team_line(
+        session.red, session, class_emojis=class_emojis
+    )
+    if blu_line or red_line:
+        lines.append(
+            f"🔵 **BLU:** {blu_line or '*Empty*'}\n"
+            f"🔴 **RED:** {red_line or '*Empty*'}"
+        )
+    return "\n".join(lines)
+
+
 class _MapVoteButton(discord.ui.Button):
-    def __init__(self, cog: PugCog, channel_id: int, map_name: str, votes: int) -> None:
-        label = f"{map_name} ({votes})" if votes else map_name
+    def __init__(
+        self,
+        cog: PugCog,
+        channel_id: int,
+        map_name: str,
+        votes: int,
+        *,
+        multiplier: float = 1.0,
+        row: int | None = None,
+    ) -> None:
+        locked = multiplier <= 0.0
+        # Keep the gamemode prefix (pl_, koth_, cp_) while stripping trailing version suffixes
+        # so 4 buttons stay cleanly on a single row without flex-wrapping.
+        short_name = canonical_map_key(map_name) or map_name
+        if locked:
+            label = f"{short_name} (Locked)"
+            style = discord.ButtonStyle.secondary
+        else:
+            label = f"{short_name} ({votes})" if votes else short_name
+            style = (
+                discord.ButtonStyle.primary
+                if votes > 0
+                else discord.ButtonStyle.secondary
+            )
         super().__init__(
             label=label[:80],
-            style=discord.ButtonStyle.secondary,
+            style=style,
+            disabled=locked,
             custom_id=f"pug_map:{channel_id}:{map_name}"[:100],
+            row=row,
         )
         self.cog = cog
         self.channel_id = channel_id
@@ -344,11 +433,81 @@ class _MapVoteButton(discord.ui.Button):
 
 
 class MapVoteView(discord.ui.View):
+    """Legacy View fallback with vote button rows for MAP_VOTE."""
+
     def __init__(self, cog: PugCog, channel_id: int, session: PugSession) -> None:
         super().__init__(timeout=None)
-        tally = session.map_vote_tally()
-        for map_name in session.map_pool:
-            self.add_item(_MapVoteButton(cog, channel_id, map_name, tally[map_name]))
+        entries = session.map_vote_breakdown()
+        per_row = 4 if 5 <= len(entries) <= 8 else 5
+        for idx, entry in enumerate(entries):
+            self.add_item(
+                _MapVoteButton(
+                    cog,
+                    channel_id,
+                    entry.map_name,
+                    entry.votes,
+                    multiplier=entry.multiplier,
+                    row=idx // per_row,
+                )
+            )
+
+
+class MapVoteGridLayoutView(discord.ui.LayoutView):
+    """Option A: Wide 2x2 Pillow map-card strips inside a full-width Components V2 Container."""
+
+    def __init__(
+        self,
+        cog: PugCog,
+        channel_id: int,
+        session: PugSession,
+        *,
+        grid_attachments: tuple[str, ...] | list[str] = ("map_vote_0.png",),
+        deadline_ts: int | None = None,
+        total_seconds: int | None = None,
+        status_note: str | None = None,
+        class_emojis: Mapping[TF2Class, str] | None = None,
+    ) -> None:
+        super().__init__(timeout=None)
+        entries = session.map_vote_breakdown()
+
+        container = discord.ui.Container(accent_colour=discord.Color.green())
+        container.add_item(
+            discord.ui.TextDisplay(
+                _build_map_vote_header_text(
+                    session,
+                    deadline_ts=deadline_ts,
+                    total_seconds=total_seconds,
+                    status_note=status_note,
+                    class_emojis=class_emojis,
+                )
+            )
+        )
+        for idx, filename in enumerate(grid_attachments):
+            container.add_item(
+                discord.ui.MediaGallery(
+                    discord.MediaGalleryItem(
+                        media=f"attachment://{filename}",
+                        description=f"Weighted Map Vote ({idx + 1}/{len(grid_attachments)})",
+                    )
+                )
+            )
+
+        per_row = 4 if 5 <= len(entries) <= 8 else 5
+        for start in range(0, len(entries), per_row):
+            chunk = entries[start : start + per_row]
+            buttons = [
+                _MapVoteButton(
+                    cog,
+                    channel_id,
+                    entry.map_name,
+                    entry.votes,
+                    multiplier=entry.multiplier,
+                )
+                for entry in chunk
+            ]
+            container.add_item(discord.ui.ActionRow(*buttons))
+
+        self.add_item(container)
 
 
 class LiveMatchView(discord.ui.View):

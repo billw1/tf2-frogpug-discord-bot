@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -160,3 +161,42 @@ class ServerInfo:
         if self.password:
             return f"connect {self.sdr_ip_and_port}; password {self.password}"
         return f"connect {self.sdr_ip_and_port}"
+
+
+_MAP_VERSION_SUFFIX_RE = re.compile(
+    r"_(?:final\d*[a-z0-9]*|rc(?:\d+[a-z0-9]*|x)|f\d+[a-z0-9]*|b\d+[a-z0-9]*|a\d+[a-z0-9]*|v\d+[a-z0-9]*|u\d+[a-z0-9]*)(?:-[a-z0-9]+)*$",
+    re.IGNORECASE,
+)
+
+
+def canonical_map_key(map_name: str) -> str:
+    """Return a version-stripped lowercase map key (e.g. 'pl_upward_f12' -> 'pl_upward')."""
+    cleaned = map_name.strip().lower()
+    if not cleaned:
+        return ""
+    return _MAP_VERSION_SUFFIX_RE.sub("", cleaned) or cleaned
+
+
+@dataclass(frozen=True)
+class MapVoteEntry:
+    """Computed weighted-vote state for a single map in the map pool."""
+
+    map_name: str
+    votes: int
+    multiplier: float
+    weight: float
+    probability: float
+    recent_games_ago: int | None = None
+
+
+@dataclass(frozen=True)
+class MapVoteResult:
+    """Snapshot of a completed weighted map draw."""
+
+    winner: str
+    roll_point: float
+    winner_probability: float
+    winner_votes: int
+    winner_multiplier: float
+    entries: tuple[MapVoteEntry, ...]
+

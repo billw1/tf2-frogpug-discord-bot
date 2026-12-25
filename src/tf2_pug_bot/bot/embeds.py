@@ -11,6 +11,7 @@ from tf2_pug_bot.config import BotConfig
 from tf2_pug_bot.pug.engine import PugSession
 from tf2_pug_bot.pug.models import (
     DraftOrder,
+    MapVoteResult,
     Player,
     PugMode,
     PugPhase,
@@ -229,6 +230,35 @@ def _mode_badge(mode: PugMode) -> str:
     return "🔒 Restricted" if mode == PugMode.RESTRICTED else "🔓 Unrestricted"
 
 
+def format_map_vote_odds_bar(probability: float, width: int = 10) -> str:
+    """Render a compact Unicode bar representing a map's weighted draw odds."""
+    clamped = max(0.0, min(1.0, probability))
+    filled = round(clamped * width)
+    return "█" * filled + "░" * (width - filled)
+
+
+def format_multiplier_tag(multiplier: float) -> str:
+    """Format a recency multiplier cleanly (e.g. 0.5 -> '0.5x', 0.75 -> '0.75x')."""
+    if multiplier <= 0.0:
+        return "locked"
+    return f"{multiplier:.2f}".rstrip("0").rstrip(".") + "x"
+
+
+def format_map_vote_result_summary(result: MapVoteResult) -> str:
+    """Return a concise summary line describing the completed weighted draw."""
+    pct = round(result.winner_probability * 100)
+    votes_word = "vote" if result.winner_votes == 1 else "votes"
+    extra = (
+        f", {format_multiplier_tag(result.winner_multiplier)} recent"
+        if result.winner_multiplier < 1.0
+        else ""
+    )
+    return (
+        f"Weighted draw selected **`{result.winner}`** "
+        f"(**{pct}%** odds — {result.winner_votes} {votes_word}{extra})"
+    )
+
+
 def build_pug_embed(
     session: PugSession,
     *,
@@ -239,6 +269,7 @@ def build_pug_embed(
     reused_server: bool = False,
     dm_connect: bool = False,
     class_emojis: Mapping[TF2Class, str] | None = None,
+    map_grid_attachment: str | None = None,
 ) -> discord.Embed:
     """Build the live status embed for the current PUG phase."""
     timer = format_timer_bar(deadline_ts, total_seconds)
@@ -387,9 +418,17 @@ def build_pug_embed(
             )
 
     elif session.phase == PugPhase.MAP_VOTE:
+        voted_count = len(session.map_votes)
+        desc_parts: list[str] = []
+        if timer:
+            desc_parts.append(timer)
+        desc_parts.append(
+            f"**{voted_count}/{session.max_players}** voted — weighted draw "
+            "(each vote adds odds; recently played maps have reduced weight)."
+        )
         embed = discord.Embed(
             title=f"Map Vote — {_mode_badge(session.mode)}",
-            description=timer or None,
+            description="\n".join(desc_parts),
             color=discord.Color.green(),
         )
         embed.add_field(
@@ -402,13 +441,39 @@ def build_pug_embed(
             value=_format_team_roster(session.red, session, class_emojis=class_emojis),
             inline=True,
         )
+        if map_grid_attachment:
+            embed.set_image(url=f"attachment://{map_grid_attachment}")
+        else:
+            breakdown_lines: list[str] = []
+            for entry in session.map_vote_breakdown():
+                bar = format_map_vote_odds_bar(entry.probability, width=8)
+                pct = round(entry.probability * 100)
+                recency = (
+                    f" · 🕒 {format_multiplier_tag(entry.multiplier)}"
+                    if entry.multiplier < 1.0
+                    else ""
+                )
+                breakdown_lines.append(
+                    f"`{bar}` **{pct}%** `{entry.map_name}` ({entry.votes}){recency}"
+                )
+            if breakdown_lines:
+                embed.add_field(
+                    name="Weighted Odds",
+                    value="\n".join(breakdown_lines),
+                    inline=False,
+                )
 
     elif session.phase == PugPhase.BOOKING:
+        desc_lines = [f"Map: **`{session.selected_map}`**"]
+        if session.map_vote_result is not None:
+            desc_lines.append(format_map_vote_result_summary(session.map_vote_result))
         embed = discord.Embed(
             title="Starting Server...",
-            description=f"Map: **`{session.selected_map}`**",
+            description="\n".join(desc_lines),
             color=discord.Color.light_grey(),
         )
+        if map_grid_attachment:
+            embed.set_image(url=f"attachment://{map_grid_attachment}")
 
     elif session.phase == PugPhase.LIVE:
         srv = session.server
@@ -422,6 +487,8 @@ def build_pug_embed(
             f"**Server:** {srv.server_name if srv else 'N/A'}{reused_tag}",
             connect_hint,
         ]
+        if session.map_vote_result is not None:
+            desc_lines.append(format_map_vote_result_summary(session.map_vote_result))
         if srv and srv.stv_connect:
             desc_lines.append(f"**STV:** `{srv.stv_connect}`")
         if srv and srv.sdr_stv_connect:
@@ -441,6 +508,8 @@ def build_pug_embed(
             value=_format_team_roster(session.red, session, class_emojis=class_emojis),
             inline=True,
         )
+        if map_grid_attachment:
+            embed.set_image(url=f"attachment://{map_grid_attachment}")
 
     else:
         embed = discord.Embed(

@@ -33,6 +33,8 @@ DEFAULT_CLASS_EMOJI_NAMES: dict[str, str] = {
     "Spy": "spy",
 }
 
+DEFAULT_MAP_VOTE_RECENCY_WEIGHTS: tuple[float, ...] = (0.5, 0.75)
+
 
 def _optional_int_env(name: str) -> int | None:
     raw = os.getenv(name, "").strip()
@@ -146,6 +148,12 @@ class BotConfig:
     class_emoji_names: dict[str, str] = field(
         default_factory=lambda: dict(DEFAULT_CLASS_EMOJI_NAMES)
     )
+    map_vote_recency_weights: tuple[float, ...] = DEFAULT_MAP_VOTE_RECENCY_WEIGHTS
+    map_thumbnails_dir: Path = field(default_factory=lambda: Path("assets") / "maps")
+    map_thumbnail_cache_dir: Path = field(
+        default_factory=lambda: Path("data") / "map_thumbnails"
+    )
+    map_thumbnails: dict[str, str] = field(default_factory=dict)
 
     map_pool: tuple[str, ...] = field(default_factory=lambda: DEFAULT_MAP_POOL)
     history_file: Path = field(default_factory=lambda: Path("data") / "history.json")
@@ -190,6 +198,42 @@ class BotConfig:
                 if raw_maps
                 else DEFAULT_MAP_POOL
             )
+
+        found_weights, raw_toml_weights = _section_val(
+            toml_data, "pug", "map_vote_recency_weights"
+        )
+        if found_weights and isinstance(raw_toml_weights, list):
+            recency_weights = tuple(
+                max(0.0, float(w)) for w in raw_toml_weights
+            )
+        else:
+            raw_weights = os.getenv("MAP_VOTE_RECENCY_WEIGHTS", "").strip()
+            recency_weights = (
+                tuple(
+                    max(0.0, float(w.strip()))
+                    for w in raw_weights.split(",")
+                    if w.strip()
+                )
+                if raw_weights
+                else DEFAULT_MAP_VOTE_RECENCY_WEIGHTS
+            )
+
+        raw_thumbs_dir = _pick_str(
+            toml_data, "maps", "thumbnails_dir", "MAP_THUMBNAILS_DIR", "assets/maps"
+        )
+        map_thumbnails_dir = Path(raw_thumbs_dir) if raw_thumbs_dir else Path("assets") / "maps"
+
+        raw_thumbs_section = (
+            toml_data.get("maps", {}).get("thumbnails", {})
+            if isinstance(toml_data.get("maps"), dict)
+            and isinstance(toml_data.get("maps", {}).get("thumbnails"), dict)
+            else {}
+        )
+        map_thumbnails = {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in raw_thumbs_section.items()
+            if str(k).strip() and str(v).strip()
+        }
 
         return cls(
             discord_token=os.getenv("DISCORD_TOKEN", "").strip(),
@@ -317,6 +361,9 @@ class BotConfig:
                     else {}
                 ),
             },
+            map_vote_recency_weights=recency_weights,
+            map_thumbnails_dir=map_thumbnails_dir,
+            map_thumbnails=map_thumbnails,
             map_pool=map_pool,
         )
 

@@ -932,14 +932,16 @@ async def test_map_vote_pings_all_real_players() -> None:
     session.phase = PugPhase.MAP_VOTE
     session.map_pool = ["pl_upward", "koth_product_final"]
 
-    embed_msg = MagicMock(edit=AsyncMock())
+    embed_msg = MagicMock(edit=AsyncMock(), delete=AsyncMock())
     state = ChannelPugState(session=session, message=embed_msg)
 
     await cog._enter_phase(channel, state)
     cog._cancel_timer(state)
 
-    channel.send.assert_awaited_once()
-    sent_text = channel.send.await_args.args[0]
+    embed_msg.delete.assert_awaited_once()
+    ping_calls = [call for call in channel.send.await_args_list if call.args]
+    assert len(ping_calls) == 1
+    sent_text = ping_calls[0].args[0]
     assert "Map vote" in sent_text
     assert "<@101>" in sent_text
     assert "<@202>" in sent_text

@@ -5,16 +5,19 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass, field
 
-from tf2_pug_bot.config import DEFAULT_MAP_POOL
+from tf2_pug_bot.config import DEFAULT_MAP_POOL, DEFAULT_MAP_VOTE_RECENCY_WEIGHTS
 from tf2_pug_bot.pug.models import (
     TADPOLE_RESTRICTED_CLASSES,
     DraftOrder,
+    MapVoteEntry,
+    MapVoteResult,
     Player,
     PugMode,
     PugPhase,
     ServerInfo,
     Team,
     TF2Class,
+    canonical_map_key,
 )
 
 
@@ -30,6 +33,8 @@ class PugSession:
     draft_order: DraftOrder = DraftOrder.SNAKE
     map_pool: tuple[str, ...] = DEFAULT_MAP_POOL
     prev_med_ids: frozenset[int] = frozenset()
+    recent_maps: tuple[str, ...] = ()
+    map_vote_recency_weights: tuple[float, ...] = DEFAULT_MAP_VOTE_RECENCY_WEIGHTS
     allow_tadpole_demo_sniper: bool = False
 
     phase: PugPhase = PugPhase.QUEUE
@@ -52,6 +57,7 @@ class PugSession:
 
     map_votes: dict[int, str] = field(default_factory=dict)
     selected_map: str | None = None
+    map_vote_result: MapVoteResult | None = None
     server: ServerInfo | None = None
 
     def __post_init__(self) -> None:
@@ -370,6 +376,7 @@ class PugSession:
             if not self.unpicked_ids:
                 self.phase = PugPhase.MAP_VOTE
                 self.map_votes.clear()
+                self.map_vote_result = None
             else:
                 self.active_team_name = "BLU"
                 self.phase = PugPhase.DRAFT_PLAYER_PICK
@@ -555,6 +562,7 @@ class PugSession:
         if not self.unpicked_ids and not self.pending_class_picks:
             self.phase = PugPhase.MAP_VOTE
             self.map_votes.clear()
+            self.map_vote_result = None
             return self.phase
 
         if self.unpicked_ids:
@@ -678,50 +686,129 @@ class PugSession:
         return player, chosen
 
     # ------------------------------------------------------------------
-    # Phase 7: Map Vote
+    # Phase 7: Weighted Map Vote
     # ------------------------------------------------------------------
+
+    def map_recency_info(self, map_name: str) -> tuple[float, int | None]:
+        """Return `(multiplier, games_ago)` for `map_name` based on recent guild maps."""
+        if not self.recent_maps or not self.map_vote_recency_weights:
+            return 1.0, None
+        target_exact = map_name.strip().lower()
+        target_key = canonical_map_key(map_name)
+        limit = min(len(self.recent_maps), len(self.map_vote_recency_weights))
+        for idx in range(limit):
+            prev = self.recent_maps[idx]
+            prev_exact = prev.strip().lower()
+            if prev_exact == target_exact or (
+                target_key and canonical_map_key(prev) == target_key
+            ):
+                return max(0.0, float(self.map_vote_recency_weights[idx])), idx + 1
+        return 1.0, None
 
     def cast_map_vote(
         self, user_id: int, map_name: str, rng: random.Random | None = None
     ) -> PugPhase:
-        """Cast or change a participant's map vote. Ends early on majority or full vote."""
+        """Cast or change a participant's map vote. Ends early only when all players vote."""
         if self.phase != PugPhase.MAP_VOTE:
             raise PugError("Map voting is not active.")
         if user_id not in self.players:
             raise PugError("Only match participants can vote on the map.")
         if map_name not in self.map_pool:
             raise PugError(f"Unknown map: {map_name}")
+        multiplier, _ = self.map_recency_info(map_name)
+        if multiplier <= 0.0:
+            raise PugError(
+                f"`{map_name}` was played too recently and cannot be voted this match."
+            )
         self.map_votes[user_id] = map_name
 
-        tally = self.map_vote_tally()
-        majority = (self.max_players // 2) + 1
-        if (
-            max(tally.values(), default=0) >= majority
-            or len(self.map_votes) == self.max_players
-        ):
+        if len(self.map_votes) >= self.max_players:
             self.finalize_map_vote(rng=rng)
         return self.phase
 
     def map_vote_tally(self) -> dict[str, int]:
-        """Return vote counts for every map in the map pool."""
+        """Return raw vote counts for every map in the map pool."""
         counts = {m: 0 for m in self.map_pool}
         for chosen in self.map_votes.values():
             if chosen in counts:
                 counts[chosen] += 1
         return counts
 
+    def map_vote_breakdown(self) -> list[MapVoteEntry]:
+        """Compute raw votes, recency multipliers, effective weights, and win odds."""
+        tally = self.map_vote_tally()
+        raw_items: list[tuple[str, int, float, float, int | None]] = []
+        total_weight = 0.0
+        for map_name in self.map_pool:
+            votes = tally[map_name]
+            multiplier, games_ago = self.map_recency_info(map_name)
+            weight = votes * multiplier
+            total_weight += weight
+            raw_items.append((map_name, votes, multiplier, weight, games_ago))
+
+        if total_weight > 0.0:
+            return [
+                MapVoteEntry(
+                    map_name=map_name,
+                    votes=votes,
+                    multiplier=multiplier,
+                    weight=weight,
+                    probability=weight / total_weight,
+                    recent_games_ago=games_ago,
+                )
+                for map_name, votes, multiplier, weight, games_ago in raw_items
+            ]
+
+        # No votes cast yet: distribute fallback odds by recency multiplier so fresh maps are favored
+        mult_sum = sum(multiplier for _, _, multiplier, _, _ in raw_items)
+        pool_len = len(raw_items)
+        return [
+            MapVoteEntry(
+                map_name=map_name,
+                votes=votes,
+                multiplier=multiplier,
+                weight=0.0,
+                probability=(
+                    (multiplier / mult_sum)
+                    if mult_sum > 0.0
+                    else (1.0 / pool_len if pool_len else 0.0)
+                ),
+                recent_games_ago=games_ago,
+            )
+            for map_name, votes, multiplier, _, games_ago in raw_items
+        ]
+
     def finalize_map_vote(self, rng: random.Random | None = None) -> str:
-        """Select the winning map (random tie-break) and enter BOOKING."""
+        """Draw the winning map using weighted odds and enter BOOKING."""
         if self.phase != PugPhase.MAP_VOTE:
             raise PugError("Map voting is not active.")
+        if not self.map_pool:
+            raise PugError("Map pool is empty.")
         chooser = rng or random.Random()
-        tally = self.map_vote_tally()
-        top_votes = max(tally.values(), default=0)
-        tied = [m for m, count in tally.items() if count == top_votes]
-        winner = chooser.choice(tied)
-        self.selected_map = winner
+        entries = self.map_vote_breakdown()
+        roll = chooser.random()
+
+        winner_entry = entries[-1]
+        cumulative = 0.0
+        for entry in entries:
+            if entry.probability <= 0.0:
+                continue
+            winner_entry = entry
+            cumulative += entry.probability
+            if roll < cumulative:
+                break
+
+        self.selected_map = winner_entry.map_name
+        self.map_vote_result = MapVoteResult(
+            winner=winner_entry.map_name,
+            roll_point=roll,
+            winner_probability=winner_entry.probability,
+            winner_votes=winner_entry.votes,
+            winner_multiplier=winner_entry.multiplier,
+            entries=tuple(entries),
+        )
         self.phase = PugPhase.BOOKING
-        return winner
+        return winner_entry.map_name
 
     # ------------------------------------------------------------------
     # Phase 8: Booking / Live / Admin Helpers

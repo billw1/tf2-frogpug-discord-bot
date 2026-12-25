@@ -53,11 +53,11 @@ flowchart TD
     DraftDone -- "Yes" --> MapVote
 
     subgraph M["4. Map Vote & Server Launch"]
-        MapVote["Map Vote (30s)<br/>AU HL map pool<br/>(Early end on majority; random tie-break)"]
+        MapVote["Map Vote (30s)<br/>Weighted draw with soft recency decay (0.5x → 0.75x → 1.0x)<br/>(Ends early only when all players vote)"]
         ReuseCheck{"reuse_server = true &<br/>Active Reservation?"}
         RconReuse["Reuse Server via RCON<br/>exec config + changelevel"]
         BookFresh["Book Fresh Server<br/>via au.serveme.tf API"]
-        GoLive["Go Live<br/>Move Lobby VC → BLU / RED VCs<br/>Show Connect Button, STV/SDR & Optional DMs"]
+        GoLive["Go Live<br/>Move Lobby VC → BLU / RED VCs<br/>Show Connect Button, Draw Result Banner, STV/SDR & Optional DMs"]
 
         MapVote --> ReuseCheck
         ReuseCheck -- "Yes" --> RconReuse
@@ -72,7 +72,7 @@ flowchart TD
     subgraph L["5. Live Match & Cleanup"]
         Monitor["Live Match Monitor<br/>RCON sets logstf_title & tournament config<br/>Polls SDR info, logs.tf, serveme.tf & RCON status"]
         EndTrigger{"Match End Triggered?"}
-        Finish["Finish PUG<br/>Save Medics to data/history.json<br/>Return BLU/RED VC → Lobby VC<br/>Archive Finished Embed + logs.tf URL<br/>Release server if reuse_server = false or End Server"]
+        Finish["Finish PUG<br/>Save Medics & Played Map to data/history.json<br/>Return BLU/RED VC → Lobby VC<br/>Archive Finished Embed + logs.tf URL<br/>Release server if reuse_server = false or End Server"]
 
         Monitor --> EndTrigger
         EndTrigger -- "logs.tf match log uploaded<br/>Reservation expired<br/>Server empty after grace<br/>Host clicks End PUG / End Server" --> Finish
@@ -97,7 +97,7 @@ flowchart TD
   - **Tadpole Rules:** Tadpoles cannot pick **Demoman** or **Sniper** in *both* Restricted and Unrestricted PUGs (unless a host runs `/pug start allow_tadpole_demo_sniper:true`).
   - **Restricted Class Bans (`⛔<class>`):** In Restricted mode, drafted non-Tadpoles cannot pick classes they are banned from if a Tadpole is currently playing that class on either team. Captains see `⭐` (strong open class) and `⛔` (active Tadpole ban) hints while drafting.
   - **Pick Priority:** In Restricted PUGs, all **Tadpoles** are drafted first; in both modes, **previous-map Medics** (`🛡️ Med Priority`, persisted in `data/history.json`) are drafted next.
-- **Map Vote (30s):** AU HL map pool (`cp_steel_f12`, `koth_ashville_final1`, `koth_cascade_rc1a`, `koth_product_final`, `koth_proot_b6c-alt2`, `pl_swiftwater_final1`, `pl_upward_f12`, `pl_vigil_rc10`). Ends early on majority or full vote with random tie-breaking.
+- **Weighted Map Vote (30s) with Soft Recency Decay & Map Cards:** AU HL map pool (`cp_steel_f12`, `koth_ashville_final1`, `koth_cascade_rc1a`, `koth_product_final`, `koth_proot_b6c-alt2`, `pl_swiftwater_final1`, `pl_upward_f12`, `pl_vigil_rc10`). Every player's vote adds proportional odds to a weighted draw (ending early only once all players vote), while recently played maps carry soft recency decay (`0.5×` → `0.75×` → `1.0×`, configurable via `map_vote_recency_weights` and persisted per guild in `data/history.json`). Renders full-width 2×2 map-card strips with live percentages, recency badges, local/cached URL map thumbnails (`assets/maps/` or `[maps.thumbnails]`), and a draw-result banner on the **Live** embed.
 - **`au.serveme.tf` Booking, SDR/STV, RCON Reuse & `logs.tf` Match-End Detection:**
   - Auto-selects `ozfortress_hl_koth` (`koth_*`) or `ozfortress_hl_stopwatch` (`pl_*`/`cp_*`), optional server name preference (`preferred_server_prefix`), and `tournament_readymode`.
   - Provides an ephemeral **Connect** button (with both **Direct** and Valve **SDR** connect strings once booted), optional participant DMs (`dm_connect = true`, disabled by default), and public **STV** / **STV (SDR)** links on the Live embed.
@@ -122,7 +122,7 @@ flowchart TD
 | `/pug end_server` | Pug Hosts / Admin | Release the active `au.serveme.tf` reservation (and end any live PUG) |
 | `/pug sub <out_player> <in_player>` | Pug Hosts / Admin | Substitute a player in the pool, roster, or live match |
 | `/pug force_class <player> <tf2_class>` | Pug Hosts / Admin | Assign or swap a drafted player's TF2 class |
-| `/pug history` | Everyone | Show players with Med Priority / Immunity for the next map |
+| `/pug history` | Everyone | Show previous-map Medics and recent maps with recency decay weights |
 | `/pug sim_fill` | Pug Hosts / Admin | Fill remaining queue slots with simulated players (`dev_mode = true` only) |
 
 ### Discord Roles
@@ -147,7 +147,7 @@ Role names and prefixes are configurable under `[roles]` in `settings.toml`:
    - **Server Members Intent** (required to read `Tadpole`, `Experienced`, `Pug Hosts`, and `⛔<class>` roles and sync role updates).
    - **Presence Intent** (required to detect green Online status and Team Fortress 2 activity for queue expiry immunity).
 4. Under **OAuth2 → URL Generator**, select `bot` and `applications.commands`, and grant:
-   - `Send Messages`, `Embed Links`, `Read Message History`
+   - `Send Messages`, `Embed Links`, `Attach Files`, `Read Message History`
    - `Move Members` (for Lobby ↔ BLU/RED VC auto-move)
    - `Manage Channels` / `Set Voice Channel Status` (for live Lobby VC status subtitles)
    - `Manage Events` / `Create Events` (for auto-managed live Discord Scheduled Events)
