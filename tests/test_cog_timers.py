@@ -903,3 +903,103 @@ async def test_queue_expiry_sweeper_survives_transient_error_and_retries_embed_r
     second_embed = embed_msg.edit.await_args_list[1].kwargs["embed"]
     assert "Expired: Alice" in (second_embed.footer.text or "")
 
+
+async def test_map_vote_pings_all_real_players() -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugPhase
+
+    cfg = BotConfig(map_vote_timeout=60)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 80
+    ping_msg = MagicMock(spec=discord.Message)
+    ping_msg.delete = AsyncMock()
+    channel.send = AsyncMock(return_value=ping_msg)
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(),
+        rcon=MagicMock(),
+        history=MagicMock(),
+    )
+    session = PugSession(team_size=2)
+    session.add_player(Player(101, "Alice"))
+    session.add_player(Player(202, "Bob"))
+    session.add_player(Player(-1, "Sim#1"))
+    session.phase = PugPhase.MAP_VOTE
+    session.map_pool = ["pl_upward", "koth_product_final"]
+
+    embed_msg = MagicMock(edit=AsyncMock())
+    state = ChannelPugState(session=session, message=embed_msg)
+
+    await cog._enter_phase(channel, state)
+    cog._cancel_timer(state)
+
+    channel.send.assert_awaited_once()
+    sent_text = channel.send.await_args.args[0]
+    assert "Map vote" in sent_text
+    assert "<@101>" in sent_text
+    assert "<@202>" in sent_text
+    assert "<@-1>" not in sent_text
+    assert state.ping_message is ping_msg
+
+
+async def test_server_live_pings_all_real_players_when_dms_disabled() -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugPhase, ServerInfo
+
+    cfg = BotConfig(dm_connect=False, mock_serveme=True)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 81
+    channel.guild = MagicMock()
+    channel.guild.voice_channels = []
+    ping_msg = MagicMock(spec=discord.Message)
+    ping_msg.delete = AsyncMock()
+    channel.send = AsyncMock(return_value=ping_msg)
+
+    fake_server = ServerInfo(
+        reservation_id=1234,
+        server_name="Mock AU Server",
+        ip_and_port="127.0.0.1:27015",
+        password="pw",
+        rcon="rcon",
+    )
+    serveme = MagicMock()
+    serveme.book_server = AsyncMock(return_value=fake_server)
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=serveme,
+        rcon=MagicMock(),
+        history=MagicMock(),
+    )
+    session = PugSession(team_size=2)
+    session.add_player(Player(101, "Alice"))
+    session.add_player(Player(202, "Bob"))
+    session.add_player(Player(-1, "Sim#1"))
+    session.phase = PugPhase.BOOKING
+    session.selected_map = "pl_upward"
+
+    embed_msg = MagicMock(edit=AsyncMock())
+    state = ChannelPugState(session=session, message=embed_msg)
+
+    await cog._book_and_go_live(channel, state)
+
+    assert session.phase == PugPhase.LIVE
+    channel.send.assert_awaited_once()
+    sent_text = channel.send.await_args.args[0]
+    assert "Server is live" in sent_text
+    assert "pl_upward" in sent_text
+    assert "<@101>" in sent_text
+    assert "<@202>" in sent_text
+    assert "<@-1>" not in sent_text
+    assert state.ping_message is ping_msg
+
+

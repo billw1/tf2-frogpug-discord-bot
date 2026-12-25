@@ -1072,6 +1072,9 @@ class PugCog(commands.Cog):
                 self.config.map_vote_timeout,
                 self._on_map_vote_timeout,
             )
+            real_ids = [uid for uid in session.players if uid > 0]
+            if real_ids:
+                ping = f"🗺️ **Map vote!** {' '.join(f'<@{uid}>' for uid in real_ids)}"
             await self._refresh_message(channel, state, status_note=status_note)
 
         elif session.phase == PugPhase.BOOKING:
@@ -1237,8 +1240,15 @@ class PugCog(commands.Cog):
 
             state.reused_server = reused
             session.mark_live(server)
-            await self._clear_ping(state)
             await self._refresh_message(channel, state)
+            real_ids = [uid for uid in session.players if uid > 0]
+            live_ping = (
+                f"🚀 **Server is live ({winning_map})!** Click **Connect** above. "
+                f"{' '.join(f'<@{uid}>' for uid in real_ids)}"
+                if real_ids
+                else None
+            )
+            await self._set_ping(channel, state, live_ping)
 
             # 3. Move players in Lobby VC -> BLU / RED VCs
             moved = await move_teams_to_vc(channel.guild, session, self.config)
