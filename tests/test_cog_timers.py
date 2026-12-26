@@ -1005,3 +1005,95 @@ async def test_server_live_pings_all_real_players_when_dms_disabled() -> None:
     assert state.ping_message is ping_msg
 
 
+async def test_finish_live_pug_skips_history_for_sim_players(tmp_path) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugPhase, TF2Class
+
+    cfg = BotConfig(dev_mode=True, mock_serveme=True)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 82
+    channel.guild = MagicMock()
+    channel.guild.id = 999
+    channel.guild.voice_channels = []
+    channel.guild.emojis = []
+    channel.send = AsyncMock(return_value=MagicMock(spec=discord.Message))
+
+    history = PugHistoryStore(tmp_path / "history.json")
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(),
+        rcon=MagicMock(),
+        history=history,
+    )
+    cog.open_new_queue = AsyncMock()
+
+    session = PugSession(team_size=2)
+    alice = Player(101, "Alice")
+    sim = Player(-1, "Sim#1")
+    session.add_player(alice)
+    session.add_player(sim)
+    session.blu.roster[TF2Class.MEDIC] = alice
+    session.red.roster[TF2Class.MEDIC] = sim
+    session.phase = PugPhase.LIVE
+    session.selected_map = "pl_upward_f12"
+
+    embed_msg = MagicMock(edit=AsyncMock())
+    state = ChannelPugState(session=session, message=embed_msg)
+    cog.channels[channel.id] = state
+
+    await cog.finish_live_pug(channel, reason="Match ended.")
+
+    assert history.get_recent_maps(999) == []
+    assert history.get_prev_med_ids(999) == set()
+
+
+async def test_finish_live_pug_records_history_for_real_players(tmp_path) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugPhase, TF2Class
+
+    cfg = BotConfig(dev_mode=False, mock_serveme=True)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 83
+    channel.guild = MagicMock()
+    channel.guild.id = 999
+    channel.guild.voice_channels = []
+    channel.guild.emojis = []
+    channel.send = AsyncMock(return_value=MagicMock(spec=discord.Message))
+
+    history = PugHistoryStore(tmp_path / "history.json")
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(),
+        rcon=MagicMock(),
+        history=history,
+    )
+    cog.open_new_queue = AsyncMock()
+
+    session = PugSession(team_size=2)
+    alice = Player(101, "Alice")
+    bob = Player(202, "Bob")
+    session.add_player(alice)
+    session.add_player(bob)
+    session.blu.roster[TF2Class.MEDIC] = alice
+    session.red.roster[TF2Class.MEDIC] = bob
+    session.phase = PugPhase.LIVE
+    session.selected_map = "pl_upward_f12"
+
+    embed_msg = MagicMock(edit=AsyncMock())
+    state = ChannelPugState(session=session, message=embed_msg)
+    cog.channels[channel.id] = state
+
+    await cog.finish_live_pug(channel, reason="Match ended.")
+
+    assert history.get_recent_maps(999) == ["pl_upward_f12"]
+    assert history.get_prev_med_ids(999) == {101, 202}
+
+

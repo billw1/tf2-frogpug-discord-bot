@@ -1775,12 +1775,14 @@ class PugCog(commands.Cog):
             self._cancel_tasks(state)
             await self._clear_ping(state)
 
-            meds = state.session.medic_user_ids()
-            self.history.set_prev_med_ids(channel.guild.id, meds)
-            if state.session.selected_map:
-                self.history.record_played_map(
-                    channel.guild.id, state.session.selected_map
-                )
+            has_sim_players = any(uid < 0 for uid in state.session.players)
+            if not has_sim_players:
+                meds = state.session.medic_user_ids()
+                self.history.set_prev_med_ids(channel.guild.id, meds)
+                if state.session.selected_map:
+                    self.history.record_played_map(
+                        channel.guild.id, state.session.selected_map
+                    )
 
             # Release server immediately when reuse_server is disabled
             if not self.config.reuse_server:
