@@ -83,7 +83,7 @@ flowchart TD
 
 ## Features
 
-- **Always-On Self-Starting Queue (`0/18`):** Configure `pug_channel_id` in `settings.toml` (or run `/pug setup`) so players can join anytime without a host starting a session. Stale in-progress messages are cleaned up on startup while archived finished match embeds are preserved.
+- **Always-On Self-Starting Queue (`0/18`) & Next Queue While Live:** Configure `pug_channel_id` in `settings.toml` (or run `/pug setup`) so players can join anytime without a host starting a session. As soon as a match goes **Live**, a **Next Highlander PUG** queue automatically opens right below it in the same channel so players who aren't in the live match can add up early (live match players cannot join). If the next queue fills to `18/18` before the live match ends, it holds until the live match finishes and then automatically starts **Ready-Up**. Stale in-progress messages are cleaned up on startup while archived finished match embeds are preserved.
   - **Presence-Aware Queue Expiry:** Players who are green **Online**, in the **Lobby VC**, or playing **Team Fortress 2** are immune to expiry. Idle/offline players receive a shared **"Still here"** nudge after `90m` (`queue_expire = 5400`) and are removed after a `10m` grace period (`queue_nudge_grace = 600`) if they don't respond.
   - **Live Role & Nickname Sync:** Changes to Discord roles (`Tadpole`, `Experienced`, `⛔<class>`) and nicknames sync live during queue and draft.
   - **Lobby VC Status & Live Discord Scheduled Events:** Displays the current queue count and PUG phase in the Lobby VC status subtitle (restoring it if Discord clears it when the VC empties) and automatically manages a live Discord Scheduled Event once the queue reaches `live_event_min_players` (default `6`).
@@ -116,11 +116,11 @@ flowchart TD
 | Command | Access | Description |
 | --- | --- | --- |
 | `/pug setup` | Pug Hosts / Admin | Bind the current channel for self-starting PUGs and open a queue |
-| `/pug start [allow_tadpole_demo_sniper]` | Pug Hosts / Admin | Open a new queue (optionally allowing Tadpoles to play Demo/Sniper) |
-| `/pug cancel` | Pug Hosts / Admin | Cancel the active PUG (reopens a fresh queue in self-starting channels) |
-| `/pug end` | Pug Hosts / Admin | End the live PUG, return VC players, save Medics, and reopen queue |
+| `/pug start [allow_tadpole_demo_sniper]` | Pug Hosts / Admin | Open a new queue if none is active (never overwrites a live match), or toggle the Tadpole Demo/Sniper override on an open queue |
+| `/pug cancel [target]` | Pug Hosts / Admin | Cancel an active PUG (`target: Live Match` or `Next Queue` required when both are active; cancelling a live match skips history and unblocks the next queue) |
+| `/pug end` | Pug Hosts / Admin | End the live PUG, return VC players, save Medics, and promote/reopen the next queue |
 | `/pug end_server` | Pug Hosts / Admin | Release the active `au.serveme.tf` reservation (and end any live PUG) |
-| `/pug sub <out_player> <in_player>` | Pug Hosts / Admin | Substitute a player in the pool, roster, or live match |
+| `/pug sub <out_player> <in_player> [target]` | Pug Hosts / Admin | Substitute a player (`target: Live Match` or `Next Queue` required when both are active; subbing a queued player into the live match removes them from the next queue) |
 | `/pug force_class <player> <tf2_class>` | Pug Hosts / Admin | Assign or swap a drafted player's TF2 class |
 | `/pug history` | Everyone | Show previous-map Medics and recent maps with recency decay weights |
 | `/pug sim_fill` | Pug Hosts / Admin | Fill remaining queue slots with simulated players (`dev_mode = true` only) |

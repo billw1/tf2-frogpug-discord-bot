@@ -980,3 +980,41 @@ def test_non_tadpole_forced_onto_demo_or_sniper_to_protect_remaining_tadpoles() 
     session.blu.roster.pop(TF2Class.SNIPER)
     allowed_override, _ = session.eligible_classes_for(session.players[16], session.blu)
     assert set(allowed_override) == {TF2Class.SNIPER, TF2Class.MEDIC}
+
+
+def test_deferred_ready_up_holds_full_queue_until_released() -> None:
+    session = PugSession(team_size=2, defer_ready_up=True)
+    for uid in range(1, 5):
+        phase = session.add_player(Player(uid, f"P{uid}"))
+        assert phase == PugPhase.QUEUE
+
+    assert session.phase == PugPhase.QUEUE
+    assert session.is_queue_waiting is True
+
+    # Extra player still rejected once full
+    with pytest.raises(PugError, match="already full"):
+        session.add_player(Player(5, "P5"))
+
+    # Leaving while full works and clears waiting flag
+    session.remove_player(4)
+    assert session.is_queue_waiting is False
+
+    # Re-filling holds again in QUEUE
+    assert session.add_player(Player(5, "P5")) == PugPhase.QUEUE
+    assert session.is_queue_waiting is True
+
+    # Releasing the hold on a full queue transitions immediately to READY_UP
+    assert session.release_queue_hold() == PugPhase.READY_UP
+    assert session.defer_ready_up is False
+    assert session.is_queue_waiting is False
+    assert session.ready_ids == set()
+
+
+def test_release_queue_hold_on_partial_queue_stays_in_queue() -> None:
+    session = PugSession(team_size=2, defer_ready_up=True)
+    session.add_player(Player(1, "P1"))
+    assert session.is_queue_waiting is False
+
+    assert session.release_queue_hold() == PugPhase.QUEUE
+    assert session.defer_ready_up is False
+    assert len(session.players) == 1

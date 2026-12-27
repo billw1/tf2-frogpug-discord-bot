@@ -36,6 +36,7 @@ class PugSession:
     recent_maps: tuple[str, ...] = ()
     map_vote_recency_weights: tuple[float, ...] = DEFAULT_MAP_VOTE_RECENCY_WEIGHTS
     allow_tadpole_demo_sniper: bool = False
+    defer_ready_up: bool = False
 
     phase: PugPhase = PugPhase.QUEUE
     mode: PugMode = PugMode.UNRESTRICTED
@@ -93,6 +94,15 @@ class PugSession:
         else:
             self.pending_class_picks[self.active_team_name] = value
 
+    @property
+    def is_queue_waiting(self) -> bool:
+        """True when the queue is full but held until a live match finishes."""
+        return (
+            self.phase == PugPhase.QUEUE
+            and self.defer_ready_up
+            and len(self.players) >= self.max_players
+        )
+
     def is_participant(self, user_id: int) -> bool:
         return user_id in self.players
 
@@ -104,7 +114,7 @@ class PugSession:
     # ------------------------------------------------------------------
 
     def add_player(self, player: Player) -> PugPhase:
-        """Add a player to the queue; transitions to READY_UP when full."""
+        """Add a player to the queue; transitions to READY_UP when full unless held."""
         if self.phase != PugPhase.QUEUE:
             raise PugError("Players can only join during the queue phase.")
         if player.user_id in self.players:
@@ -113,7 +123,15 @@ class PugSession:
             raise PugError("The queue is already full.")
 
         self.players[player.user_id] = player
-        if len(self.players) == self.max_players:
+        if len(self.players) == self.max_players and not self.defer_ready_up:
+            self.phase = PugPhase.READY_UP
+            self.ready_ids.clear()
+        return self.phase
+
+    def release_queue_hold(self) -> PugPhase:
+        """Release a live-match queue hold and start READY_UP if already full."""
+        self.defer_ready_up = False
+        if self.phase == PugPhase.QUEUE and len(self.players) >= self.max_players:
             self.phase = PugPhase.READY_UP
             self.ready_ids.clear()
         return self.phase

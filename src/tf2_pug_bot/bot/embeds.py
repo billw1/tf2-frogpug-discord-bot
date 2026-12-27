@@ -276,9 +276,26 @@ def build_pug_embed(
     footer_text = status_note
 
     if session.phase == PugPhase.QUEUE:
+        if session.is_queue_waiting:
+            title = (
+                f"Next Highlander PUG ({len(session.players)}/{session.max_players}) — Full"
+            )
+            description = (
+                "⏳ Queue full! Ready-Up will start automatically when the live match finishes."
+            )
+            color = discord.Color.gold()
+        elif session.defer_ready_up:
+            title = f"Next Highlander PUG ({len(session.players)}/{session.max_players})"
+            description = "Live match in progress — add up for the next PUG."
+            color = discord.Color.blurple()
+        else:
+            title = f"Highlander PUG ({len(session.players)}/{session.max_players})"
+            description = None
+            color = discord.Color.blurple()
         embed = discord.Embed(
-            title=f"Highlander PUG ({len(session.players)}/{session.max_players})",
-            color=discord.Color.blurple(),
+            title=title,
+            description=description,
+            color=color,
         )
         if session.players:
             lines = [

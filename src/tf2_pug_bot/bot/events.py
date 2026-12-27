@@ -17,7 +17,10 @@ _EVENT_TITLE_PREFIX = "Highlander PUG"
 
 
 def format_live_event_title(
-    session: PugSession, min_players: int
+    session: PugSession,
+    min_players: int,
+    *,
+    next_queue: PugSession | None = None,
 ) -> str | None:
     """Return the Live Scheduled Event title, or None if no event should be active."""
     if min_players <= 0:
@@ -52,9 +55,20 @@ def format_live_event_title(
     if phase == PugPhase.BOOKING:
         return f"{_EVENT_TITLE_PREFIX} — Starting Server"
     if phase == PugPhase.LIVE:
-        if session.selected_map:
-            return f"{_EVENT_TITLE_PREFIX} — Live: {session.selected_map}"[:100]
-        return f"{_EVENT_TITLE_PREFIX} — Live"
+        base = (
+            f"{_EVENT_TITLE_PREFIX} — Live: {session.selected_map}"
+            if session.selected_map
+            else f"{_EVENT_TITLE_PREFIX} — Live"
+        )
+        if (
+            next_queue is not None
+            and next_queue.phase == PugPhase.QUEUE
+            and len(next_queue.players) > 0
+        ):
+            return (
+                f"{base} (Next: {len(next_queue.players)}/{next_queue.max_players})"
+            )[:100]
+        return base[:100]
     return None
 
 
@@ -71,13 +85,19 @@ class LiveEventManager:
         guild: discord.Guild | None,
         channel_name: str,
         session: PugSession | None,
+        *,
+        next_queue: PugSession | None = None,
     ) -> None:
         """Ensure the guild's live event matches `session` (or is ended when below threshold)."""
         if guild is None or self.config.live_event_min_players <= 0:
             return
 
         title = (
-            format_live_event_title(session, self.config.live_event_min_players)
+            format_live_event_title(
+                session,
+                self.config.live_event_min_players,
+                next_queue=next_queue,
+            )
             if session is not None
             else None
         )

@@ -88,7 +88,11 @@ async def return_players_to_lobby(
     return moved
 
 
-def format_vc_status(session: PugSession) -> str | None:
+def format_vc_status(
+    session: PugSession,
+    *,
+    next_queue: PugSession | None = None,
+) -> str | None:
     """Return a concise Voice Channel status line for the current PUG phase."""
     phase = session.phase
     if phase == PugPhase.QUEUE:
@@ -112,7 +116,14 @@ def format_vc_status(session: PugSession) -> str | None:
     if phase == PugPhase.BOOKING:
         return "Starting Server..."
     if phase == PugPhase.LIVE:
-        return f"Live: {session.selected_map}" if session.selected_map else "Live Match"
+        base = f"Live: {session.selected_map}" if session.selected_map else "Live Match"
+        if (
+            next_queue is not None
+            and next_queue.phase == PugPhase.QUEUE
+            and len(next_queue.players) > 0
+        ):
+            return f"{base} • Next: {len(next_queue.players)}/{next_queue.max_players}"
+        return base
     return None
 
 
