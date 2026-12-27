@@ -312,8 +312,16 @@ def build_pug_embed(
             description=desc,
             color=discord.Color.teal(),
         )
-        embed.add_field(name="🔒 Restricted", value=f"**{restricted}**", inline=True)
-        embed.add_field(name="🔓 Unrestricted", value=f"**{unrestricted}**", inline=True)
+        embed.add_field(
+            name="🔒 Restricted",
+            value=f"**{restricted}**\n🐸 Tadpoles drafted first · ⛔ bans active on Tadpoles' classes",
+            inline=True,
+        )
+        embed.add_field(
+            name="🔓 Unrestricted",
+            value=f"**{unrestricted}**\nOpen draft · No ⛔ class bans",
+            inline=True,
+        )
 
     elif session.phase == PugPhase.CAPTAIN_VOLUNTEER:
         desc = f"Random fill if under 2\n{timer}" if timer else "Random fill if under 2"
