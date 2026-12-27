@@ -303,6 +303,34 @@ class PugSession:
                     classes.add(cls)
         return classes
 
+    def forced_demo_sniper_for_team(
+        self, team: Team, *, exclude_user_id: int | None = None
+    ) -> list[TF2Class]:
+        """Return open Demoman/Sniper classes a non-Tadpole pick on `team` is forced onto."""
+        if self.allow_tadpole_demo_sniper:
+            return []
+        slots_after = self.team_size - len(team.roster) - 1
+        if slots_after <= 0:
+            return []
+        open_classes = team.open_classes()
+        open_restricted = [
+            c for c in open_classes if c in TADPOLE_RESTRICTED_CLASSES
+        ]
+        if not open_restricted:
+            return []
+        unpicked_non_tadpoles = sum(
+            1
+            for uid in self.unpicked_ids
+            if uid != exclude_user_id and not self.players[uid].is_tadpole
+        )
+        min_future_tadpoles = max(0, slots_after - unpicked_non_tadpoles)
+        open_non_restricted = [
+            c for c in open_classes if c not in TADPOLE_RESTRICTED_CLASSES
+        ]
+        if len(open_non_restricted) <= min_future_tadpoles:
+            return open_restricted
+        return []
+
     def eligible_classes_for(
         self,
         player: Player,
@@ -334,25 +362,14 @@ class PugSession:
             blocked = set(player.banned_classes) & self.tadpole_classes_played()
             allowed = [c for c in allowed if c not in blocked]
 
-        if not player.is_tadpole and not self.allow_tadpole_demo_sniper:
-            slots_after = self.team_size - len(team.roster) - 1
-            if slots_after > 0:
-                unpicked_non_tadpoles = sum(
-                    1
-                    for uid in self.unpicked_ids
-                    if uid != player.user_id and not self.players[uid].is_tadpole
-                )
-                min_future_tadpoles = max(0, slots_after - unpicked_non_tadpoles)
-                open_restricted = [
-                    c for c in open_classes if c in TADPOLE_RESTRICTED_CLASSES
-                ]
-                open_non_restricted = [
-                    c for c in open_classes if c not in TADPOLE_RESTRICTED_CLASSES
-                ]
-                if open_restricted and len(open_non_restricted) <= min_future_tadpoles:
-                    forced = [c for c in allowed if c in TADPOLE_RESTRICTED_CLASSES]
-                    if forced:
-                        allowed = forced
+        if not player.is_tadpole:
+            forced_restricted = set(
+                self.forced_demo_sniper_for_team(team, exclude_user_id=player.user_id)
+            )
+            if forced_restricted:
+                forced = [c for c in allowed if c in forced_restricted]
+                if forced:
+                    allowed = forced
 
         if not allowed:
             return open_classes, True

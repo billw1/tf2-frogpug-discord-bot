@@ -368,9 +368,22 @@ def build_pug_embed(
         pick_counter, order_strip = format_draft_order_bar(session)
         desc_lines: list[str] = []
         if session.can_draft_next_player():
-            tier_label, _ = session.eligible_draft_players()
+            tier_label, eligible = session.eligible_draft_players()
             if tier_label:
                 desc_lines.append(f"Priority: **{tier_label}**")
+            next_non_tad = next((p for p in eligible if not p.is_tadpole), None)
+            if next_non_tad is not None:
+                forced_cls = session.forced_demo_sniper_for_team(
+                    team, exclude_user_id=next_non_tad.user_id
+                )
+                if forced_cls:
+                    cls_text = " / ".join(
+                        _class_label(c, class_emojis) for c in forced_cls
+                    )
+                    desc_lines.append(
+                        f"⚠️ **{team.name}**'s next non-Tadpole pick must play **{cls_text}** "
+                        "(Tadpoles can't play Demo/Sniper)"
+                    )
         if pick_counter:
             desc_lines.append(f"**{pick_counter}**")
         if order_strip:

@@ -1097,3 +1097,62 @@ async def test_finish_live_pug_records_history_for_real_players(tmp_path) -> Non
     assert history.get_prev_med_ids(999) == {101, 202}
 
 
+
+
+def test_draft_embed_warns_captain_when_next_non_tadpole_forced_onto_demo_sniper() -> None:
+    from tf2_pug_bot.bot.embeds import build_pug_embed
+    from tf2_pug_bot.pug.models import Player, PugPhase, Team, TF2Class
+
+    session = PugSession(team_size=9)
+    for uid in range(1, 19):
+        session.players[uid] = Player(
+            uid, f"Player{uid}", is_tadpole=(uid in (17, 18))
+        )
+    session.blu = Team("BLU", captain_id=1)
+    session.red = Team("RED", captain_id=2)
+    session.blu.roster = {
+        TF2Class.SCOUT: session.players[1],
+        TF2Class.SOLDIER: session.players[3],
+        TF2Class.PYRO: session.players[4],
+        TF2Class.HEAVY: session.players[5],
+        TF2Class.ENGINEER: session.players[6],
+        TF2Class.SPY: session.players[7],
+    }
+    session.red.roster = {
+        TF2Class.SCOUT: session.players[2],
+        TF2Class.SOLDIER: session.players[8],
+        TF2Class.PYRO: session.players[9],
+        TF2Class.DEMOMAN: session.players[10],
+        TF2Class.HEAVY: session.players[11],
+        TF2Class.ENGINEER: session.players[12],
+        TF2Class.SNIPER: session.players[13],
+        TF2Class.SPY: session.players[14],
+    }
+    # BLU has Demo, Sniper, Medic open (slots_after=2) with 2 non-Tadpoles (15, 16) + 2 Tadpoles (17, 18)
+    session.unpicked_ids = [15, 16, 17, 18]
+    session.active_team_name = "BLU"
+    session.draft_picks_made = 12  # BLU's turn in snake
+    session.phase = PugPhase.DRAFT_PLAYER_PICK
+
+    embed = build_pug_embed(session)
+    assert embed.description is not None
+    assert (
+        "⚠️ **BLU**'s next non-Tadpole pick must play **Demoman / Sniper** "
+        "(Tadpoles can't play Demo/Sniper)"
+    ) in embed.description
+
+    # After BLU fills Demoman with 15, only 16 (non-Tadpole) + 17, 18 (Tadpoles) remain -> Sniper only
+    session.blu.roster[TF2Class.DEMOMAN] = session.players[15]
+    session.unpicked_ids.remove(15)
+    embed_sniper = build_pug_embed(session)
+    assert embed_sniper.description is not None
+    assert (
+        "⚠️ **BLU**'s next non-Tadpole pick must play **Sniper** "
+        "(Tadpoles can't play Demo/Sniper)"
+    ) in embed_sniper.description
+
+    # When allow_tadpole_demo_sniper is True, no warning is shown
+    session.allow_tadpole_demo_sniper = True
+    embed_no_warn = build_pug_embed(session)
+    assert embed_no_warn.description is not None
+    assert "must play" not in embed_no_warn.description
