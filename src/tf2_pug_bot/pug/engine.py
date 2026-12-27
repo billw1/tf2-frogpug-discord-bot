@@ -315,6 +315,8 @@ class PugSession:
         Rules enforced:
         - Class must be open on `team`.
         - Tadpoles cannot pick Demoman or Sniper in BOTH modes (unless overridden).
+        - Non-Tadpoles are forced to pick an open Demoman/Sniper slot if skipping it
+          would leave guaranteed future Tadpole picks on `team` with no legal class.
         - In RESTRICTED mode:
           - Captains may pick any class.
           - Non-Tadpole drafted players cannot pick any class in
@@ -331,6 +333,26 @@ class PugSession:
         if self.mode == PugMode.RESTRICTED and not player.is_tadpole and not is_captain_pick:
             blocked = set(player.banned_classes) & self.tadpole_classes_played()
             allowed = [c for c in allowed if c not in blocked]
+
+        if not player.is_tadpole and not self.allow_tadpole_demo_sniper:
+            slots_after = self.team_size - len(team.roster) - 1
+            if slots_after > 0:
+                unpicked_non_tadpoles = sum(
+                    1
+                    for uid in self.unpicked_ids
+                    if uid != player.user_id and not self.players[uid].is_tadpole
+                )
+                min_future_tadpoles = max(0, slots_after - unpicked_non_tadpoles)
+                open_restricted = [
+                    c for c in open_classes if c in TADPOLE_RESTRICTED_CLASSES
+                ]
+                open_non_restricted = [
+                    c for c in open_classes if c not in TADPOLE_RESTRICTED_CLASSES
+                ]
+                if open_restricted and len(open_non_restricted) <= min_future_tadpoles:
+                    forced = [c for c in allowed if c in TADPOLE_RESTRICTED_CLASSES]
+                    if forced:
+                        allowed = forced
 
         if not allowed:
             return open_classes, True

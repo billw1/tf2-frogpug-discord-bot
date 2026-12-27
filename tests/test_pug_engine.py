@@ -901,3 +901,82 @@ def test_auto_assigns_single_eligible_class_when_multiple_open() -> None:
     )
     assert used_fallback is True
     assert set(allowed) == {TF2Class.SCOUT, TF2Class.PYRO}
+
+
+def test_non_tadpole_forced_onto_demo_or_sniper_to_protect_remaining_tadpoles() -> None:
+    # 9v9 Unrestricted with 2 Tadpoles (17, 18) left at the end of the draft
+    session = PugSession(team_size=9)
+    players = _make_players(
+        18,
+        overrides={
+            17: {"is_tadpole": True},
+            18: {"is_tadpole": True},
+        },
+    )
+    _advance_to_mode_vote(session, players)
+    session.finalize_mode_vote()  # UNRESTRICTED
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    session.pick_captain_class(1, TF2Class.SCOUT)
+    session.pick_captain_class(2, TF2Class.SCOUT)
+
+    # Fill BLU with 6 classes (leaving Demo, Sniper, Medic open) and RED with 7 classes
+    for cls, uid in [
+        (TF2Class.SOLDIER, 3),
+        (TF2Class.PYRO, 4),
+        (TF2Class.HEAVY, 5),
+        (TF2Class.ENGINEER, 6),
+        (TF2Class.SPY, 7),
+    ]:
+        session.blu.roster[cls] = session.players[uid]
+        session.unpicked_ids.remove(uid)
+    for cls, uid in [
+        (TF2Class.SOLDIER, 8),
+        (TF2Class.PYRO, 9),
+        (TF2Class.DEMOMAN, 10),
+        (TF2Class.HEAVY, 11),
+        (TF2Class.ENGINEER, 12),
+        (TF2Class.SNIPER, 13),
+    ]:
+        session.red.roster[cls] = session.players[uid]
+        session.unpicked_ids.remove(uid)
+
+    # Remaining unpicked: 14 (non-Tad), 15 (non-Tad), 16 (non-Tad), 17 (Tad), 18 (Tad)
+    # Remove 14 so only 15, 16 (non-Tadpoles) and 17, 18 (Tadpoles) remain,
+    # and place 14 on RED (8/9 on RED, leaving 1 slot on RED and 3 slots on BLU).
+    session.red.roster[TF2Class.SPY] = session.players[14]
+    session.unpicked_ids.remove(14)
+
+    # BLU has 3 open classes: Demo, Sniper, Medic (slots_after = 2 for next pick).
+    # If 15 is drafted to BLU, unpicked_non_tadpoles = 1 (player 16) -> min_future_tadpoles = 1.
+    # open_non_restricted = [Medic] (len 1 <= 1) -> 15 MUST pick Demo or Sniper!
+    allowed, used_fallback = session.eligible_classes_for(session.players[15], session.blu)
+    assert used_fallback is False
+    assert set(allowed) == {TF2Class.DEMOMAN, TF2Class.SNIPER}
+
+    # Simulate 15 picking Demoman on BLU -> BLU now has [Sniper, Medic] open (slots_after = 1).
+    session.blu.roster[TF2Class.DEMOMAN] = session.players[15]
+    session.unpicked_ids.remove(15)
+
+    # Now 16 is the ONLY non-Tadpole left (unpicked_non_tadpoles = 0 when 16 is picking).
+    # For 16 on BLU: slots_after = 1, min_future_tadpoles = 1, open_non_restricted = [Medic] (len 1 <= 1)
+    # -> 16 is forced onto Sniper!
+    allowed_16, _ = session.eligible_classes_for(session.players[16], session.blu)
+    assert allowed_16 == [TF2Class.SNIPER]
+
+    # Draft 16 onto BLU -> because only Sniper is eligible, 16 is auto-assigned Sniper,
+    # leaving Medic open for the remaining Tadpole!
+    session.active_team_name = "BLU"
+    session.draft_picks_made = 12  # pick_index 12 -> BLU in snake
+    session.phase = PugPhase.DRAFT_PLAYER_PICK
+    blu_cap = session.blu.captain_id
+    assert blu_cap is not None
+    session.draft_player(blu_cap, 16)
+    assert session.blu.class_of(16) == TF2Class.SNIPER
+    assert session.blu.open_classes() == [TF2Class.MEDIC]
+
+    # When allow_tadpole_demo_sniper is True, non-Tadpoles are NOT forced onto Sniper
+    session.allow_tadpole_demo_sniper = True
+    session.blu.roster.pop(TF2Class.SNIPER)
+    allowed_override, _ = session.eligible_classes_for(session.players[16], session.blu)
+    assert set(allowed_override) == {TF2Class.SNIPER, TF2Class.MEDIC}
