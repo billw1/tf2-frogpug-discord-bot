@@ -178,7 +178,9 @@ def test_restricted_captain_can_pick_any_class() -> None:
     session.pick_captain_class(1, TF2Class.SCOUT)
     session.pick_captain_class(2, TF2Class.PYRO)
 
-    assert session.phase == PugPhase.DRAFT_PLAYER_PICK
+    # Only 1 Tadpole (3) exists in Restricted mode -> auto-drafted straight to class pick
+    assert session.phase == PugPhase.DRAFT_CLASS_PICK
+    assert session.pending_class_picks == {"BLU": 3}
 
 
 def test_tadpole_demo_sniper_ban_applies_in_unrestricted_too() -> None:
@@ -231,26 +233,20 @@ def test_restricted_draft_priority_and_dynamic_tadpole_class_bans() -> None:
     assert blu_cap is not None and red_cap is not None
     session.pick_captain_class(blu_cap, TF2Class.SOLDIER)
     session.pick_captain_class(red_cap, TF2Class.DEMOMAN)
-    assert session.phase == PugPhase.DRAFT_PLAYER_PICK
-    assert session.active_team.name == "BLU"
 
-    # Tier 1: Only Tadpole (3) can be drafted first
-    with pytest.raises(PugError):
-        session.draft_player(blu_cap, 4)
-    session.draft_player(blu_cap, 3)
+    # Tier 1: Only 1 Tadpole (3) -> auto-drafted directly to BLU for class pick
     assert session.phase == PugPhase.DRAFT_CLASS_PICK
+    assert session.pending_class_picks == {"BLU": 3}
 
     # Tadpole (3) picks Scout on BLU.
     # Because there is an odd number of Tadpoles (1) in Restricted snake mode,
-    # BLU (the team that took the extra Tadpole) restarts the non-Tadpole snake!
+    # BLU (the team that took the extra Tadpole) restarts the non-Tadpole snake.
+    # Tier 2: Only 1 Previous-map Medic (4) -> auto-drafted directly to BLU, and
+    # RED is immediately unlocked to draft in parallel (cross-team overlap)!
     session.pick_drafted_class(3, TF2Class.SCOUT)
     assert session.phase == PugPhase.DRAFT_PLAYER_PICK
-    assert session.active_team.name == "BLU"
-
-    # Tier 2: Previous-map Medic (4) must be picked next
-    with pytest.raises(PugError):
-        session.draft_player(blu_cap, 5)
-    session.draft_player(blu_cap, 4)
+    assert session.active_team.name == "RED"
+    assert session.pending_class_picks == {"BLU": 4}
     session.pick_drafted_class(4, TF2Class.HEAVY)
     assert session.active_team.name == "RED"  # BLU is now full (3/3); RED gets picks 3 & 4
 
@@ -461,25 +457,26 @@ def test_auto_draft_player_priority_order() -> None:
 
 
 def test_auto_draft_player_respects_restricted_tadpole_priority() -> None:
-    session = PugSession(team_size=2)
+    session = PugSession(team_size=3)
     players = _make_players(
-        4,
+        6,
         overrides={
             3: {"is_tadpole": True},
-            4: {"is_experienced": True},
+            4: {"is_tadpole": True},
+            5: {"is_experienced": True},
         },
     )
     _advance_to_mode_vote(session, players)
-    for uid in (1, 2, 3):
+    for uid in (1, 2, 3, 4):
         session.cast_mode_vote(uid, PugMode.RESTRICTED)
     session.volunteer_captain(1)
     session.volunteer_captain(2)
     session.pick_captain_class(1, TF2Class.SCOUT)
     session.pick_captain_class(2, TF2Class.SCOUT)
 
-    # Even though 4 is Experienced, Restricted mode forces Tadpole (3) first
+    # Even though 5 is Experienced, Restricted mode forces one of the Tadpoles (3 or 4) first
     chosen = session.auto_draft_player(rng=random.Random(1))
-    assert chosen.user_id == 3
+    assert chosen.user_id in {3, 4}
 
 
 def test_full_9v9_last_pick_auto_assigns_team_and_class() -> None:
@@ -704,8 +701,9 @@ def test_cross_team_overlap_and_restricted_tadpole_sync() -> None:
     session.pick_drafted_class(3, TF2Class.SOLDIER, team_name="BLU")
     assert session.pending_class_picks == {}
 
-    # Restricted 9v9 with 2 Tadpoles (3, 4): RED can draft Tadpole 4 while Tadpole 3 picks class,
-    # then non-Tadpole drafting pauses until BOTH Tadpoles finish choosing their classes!
+    # Restricted 9v9 with 2 Tadpoles (3, 4): BLU drafts Tadpole 3 -> Tadpole 4 is the only
+    # Tadpole left so RED auto-drafts Tadpole 4 in parallel, then non-Tadpole drafting pauses
+    # until BOTH Tadpoles finish choosing their classes!
     r_session = PugSession(team_size=9, draft_order=DraftOrder.SNAKE)
     r_players = _make_players(18, overrides={3: {"is_tadpole": True}, 4: {"is_tadpole": True}})
     _advance_to_mode_vote(r_session, r_players)
@@ -719,10 +717,10 @@ def test_cross_team_overlap_and_restricted_tadpole_sync() -> None:
     r_session.pick_captain_class(r_blu, TF2Class.SCOUT)
     r_session.pick_captain_class(r_red, TF2Class.SCOUT)
 
-    # Pick #1: BLU drafts Tadpole 3 -> RED can immediately draft Tadpole 4 in parallel
-    assert r_session.draft_player(r_blu, 3) == PugPhase.DRAFT_PLAYER_PICK
-    # Pick #2: RED drafts Tadpole 4 -> all Tadpoles drafted, must pause until both pick classes
-    assert r_session.draft_player(r_red, 4) == PugPhase.DRAFT_CLASS_PICK
+    # Pick #1: BLU drafts Tadpole 3 -> last Tadpole (4) auto-drafts to RED in parallel;
+    # all Tadpoles are now drafted, so non-Tadpole drafting pauses until both pick classes.
+    assert r_session.draft_player(r_blu, 3) == PugPhase.DRAFT_CLASS_PICK
+    assert r_session.pending_class_picks == {"BLU": 3, "RED": 4}
     assert r_session.can_draft_next_player() is False
     # Even after RED's Tadpole (4) picks Pyro, BLU's Tadpole (3) is still picking -> still paused!
     assert r_session.pick_drafted_class(4, TF2Class.PYRO, team_name="RED") == PugPhase.DRAFT_CLASS_PICK
@@ -752,3 +750,154 @@ def test_auto_pick_marks_dice_and_auto_picks_drafted_class() -> None:
     assert cls != TF2Class.SCOUT
     assert session.blu.class_of(3) == cls
     assert 3 in session.auto_picked_ids
+
+
+def test_priority_tier_enforcement_and_single_option_auto_skip() -> None:
+    # 4v4 Restricted with 2 Tadpoles (3, 4) and 2 Prev Meds (5, 6)
+    session = PugSession(team_size=4, prev_med_ids=frozenset({5, 6}))
+    players = _make_players(
+        8,
+        overrides={
+            3: {"is_tadpole": True},
+            4: {"is_tadpole": True},
+        },
+    )
+    _advance_to_mode_vote(session, players)
+    for uid in range(1, 6):
+        session.cast_mode_vote(uid, PugMode.RESTRICTED)
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    blu_cap = session.blu.captain_id
+    red_cap = session.red.captain_id
+    assert blu_cap is not None and red_cap is not None
+    session.pick_captain_class(blu_cap, TF2Class.SCOUT)
+    session.pick_captain_class(red_cap, TF2Class.SCOUT)
+
+    # 2 Tadpoles -> BLU must choose between them, cannot pick a Prev Med
+    assert session.phase == PugPhase.DRAFT_PLAYER_PICK
+    with pytest.raises(PugError):
+        session.draft_player(blu_cap, 5)
+
+    # BLU picks Tadpole 3 -> Tadpole 4 is the only Tadpole left so RED auto-drafts 4
+    session.draft_player(blu_cap, 3)
+    assert session.pending_class_picks == {"BLU": 3, "RED": 4}
+    assert session.phase == PugPhase.DRAFT_CLASS_PICK
+
+    session.pick_drafted_class(3, TF2Class.SOLDIER, team_name="BLU")
+    session.pick_drafted_class(4, TF2Class.PYRO, team_name="RED")
+
+    # 2 Prev Meds (5, 6) -> RED (pick #3 in snake) must choose between them, cannot pick 7
+    assert session.phase == PugPhase.DRAFT_PLAYER_PICK
+    assert session.active_team.name == "RED"
+    with pytest.raises(PugError):
+        session.draft_player(red_cap, 7)
+
+    # RED picks Prev Med 5 -> Prev Med 6 is the only Prev Med left, so BLU (pick #4) auto-drafts 6!
+    session.draft_player(red_cap, 5)
+    assert session.pending_class_picks == {"RED": 5, "BLU": 6}
+    assert session.phase == PugPhase.DRAFT_CLASS_PICK
+
+
+def test_auto_assigns_single_eligible_class_when_multiple_open() -> None:
+    # Case 1: Tadpole drafted to a team with only Demo, Sniper, and Medic open -> auto-assigned Medic
+    session = PugSession(team_size=9)
+    players = _make_players(18, overrides={17: {"is_tadpole": True}})
+    _advance_to_mode_vote(session, players)
+    session.finalize_mode_vote()  # UNRESTRICTED (Tadpoles still can't pick Demo/Sniper)
+    session.volunteer_captain(1)
+    session.volunteer_captain(2)
+    session.pick_captain_class(1, TF2Class.SCOUT)
+    session.pick_captain_class(2, TF2Class.SCOUT)
+
+    # Fill BLU with 6 classes (leaving Demo, Sniper, Medic open)
+    blu_cap = session.blu.captain_id
+    assert blu_cap is not None
+    for cls, uid in [
+        (TF2Class.SOLDIER, 3),
+        (TF2Class.PYRO, 4),
+        (TF2Class.HEAVY, 5),
+        (TF2Class.ENGINEER, 6),
+        (TF2Class.SPY, 7),
+    ]:
+        session.blu.roster[cls] = session.players[uid]
+        session.unpicked_ids.remove(uid)
+    session.active_team_name = "BLU"
+    session.draft_picks_made = 0  # pick_index 0 -> BLU
+    session.phase = PugPhase.DRAFT_PLAYER_PICK
+
+    assert set(session.blu.open_classes()) == {
+        TF2Class.DEMOMAN,
+        TF2Class.SNIPER,
+        TF2Class.MEDIC,
+    }
+    session.draft_player(blu_cap, 17)
+    # Tadpole 17 can only legally play Medic -> auto-assigned without pending class pick!
+    assert session.blu.class_of(17) == TF2Class.MEDIC
+    assert "BLU" not in session.pending_class_picks
+
+    # Case 2: Restricted non-Tadpole with active bans leaving only 1 legal class out of 3 open
+    r_session = PugSession(team_size=9)
+    r_players = _make_players(
+        18,
+        overrides={
+            3: {"is_tadpole": True},
+            4: {"is_tadpole": True},
+            10: {"banned_classes": frozenset({TF2Class.SCOUT, TF2Class.PYRO})},
+            11: {"banned_classes": frozenset({TF2Class.SCOUT, TF2Class.PYRO, TF2Class.HEAVY})},
+        },
+    )
+    _advance_to_mode_vote(r_session, r_players)
+    for uid in range(1, 11):
+        r_session.cast_mode_vote(uid, PugMode.RESTRICTED)
+    r_session.volunteer_captain(1)
+    r_session.volunteer_captain(2)
+    r_blu = r_session.blu.captain_id
+    assert r_blu is not None
+    r_session.pick_captain_class(1, TF2Class.MEDIC)
+    r_session.pick_captain_class(2, TF2Class.MEDIC)
+
+    # Tadpoles take Scout (BLU) and Pyro (RED)
+    r_session.draft_player(r_blu, 3)
+    r_session.pick_drafted_class(3, TF2Class.SCOUT, team_name="BLU")
+    r_session.pick_drafted_class(4, TF2Class.PYRO, team_name="RED")
+
+    # Fill RED so only Scout, Pyro, and Heavy remain open
+    for cls, uid in [
+        (TF2Class.SOLDIER, 5),
+        (TF2Class.DEMOMAN, 6),
+        (TF2Class.ENGINEER, 7),
+        (TF2Class.SNIPER, 8),
+        (TF2Class.SPY, 9),
+    ]:
+        r_session.red.roster[cls] = r_session.players[uid]
+        r_session.unpicked_ids.remove(uid)
+    r_session.red.roster.pop(TF2Class.PYRO)  # keep Pyro open on RED too (move Tadpole 4 to BLU Pyro? Keep 4 on BLU Pyro!)
+    r_session.blu.roster[TF2Class.PYRO] = r_session.players[4]
+    r_red = r_session.red.captain_id
+    assert r_red is not None
+    r_session.active_team_name = "RED"
+    r_session.draft_picks_made = 2  # RED's turn in snake
+    r_session.phase = PugPhase.DRAFT_PLAYER_PICK
+
+    assert set(r_session.red.open_classes()) == {
+        TF2Class.SCOUT,
+        TF2Class.PYRO,
+        TF2Class.HEAVY,
+    }
+    # Player 10 is banned from Scout & Pyro (both played by Tadpoles) -> only Heavy is eligible!
+    r_session.draft_player(r_red, 10)
+    assert r_session.red.class_of(10) == TF2Class.HEAVY
+    assert "RED" not in r_session.pending_class_picks
+
+    # Player 11 is banned from Scout & Pyro, and only Scout & Pyro remain open on RED ->
+    # fallback unlocks both open classes, so player 11 still gets a class choice (not auto-assigned)
+    r_session.active_team_name = "RED"
+    r_session.draft_picks_made = 1  # RED's turn
+    r_session.phase = PugPhase.DRAFT_PLAYER_PICK
+    r_session.draft_player(r_red, 11)
+    assert r_session.pending_class_picks.get("RED") == 11
+    allowed, used_fallback = r_session.eligible_classes_for(
+        r_session.players[11], r_session.red
+    )
+    assert used_fallback is True
+    assert set(allowed) == {TF2Class.SCOUT, TF2Class.PYRO}

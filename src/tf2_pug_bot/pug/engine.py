@@ -373,13 +373,7 @@ class PugSession:
             and self.red.has_player(self.red.captain_id)
         )
         if both_picked:
-            if not self.unpicked_ids:
-                self.phase = PugPhase.MAP_VOTE
-                self.map_votes.clear()
-                self.map_vote_result = None
-            else:
-                self.active_team_name = "BLU"
-                self.phase = PugPhase.DRAFT_PLAYER_PICK
+            return self._sync_draft_state()
         return self.phase
 
     def auto_pick_captain_classes(
@@ -463,6 +457,20 @@ class PugSession:
                 return False
         return True
 
+    def _assign_drafted_player(
+        self, team: Team, user_id: int, pick_idx: int
+    ) -> None:
+        """Draft `user_id` onto `team`, auto-assigning their class if only 1 is eligible."""
+        self.unpicked_ids.remove(user_id)
+        self.draft_picks_made += 1
+        player = self.players[user_id]
+        allowed, _ = self.eligible_classes_for(player, team, is_captain_pick=False)
+        if len(allowed) == 1:
+            team.roster[allowed[0]] = player
+        else:
+            self.pending_class_picks[team.name] = user_id
+            self.pending_pick_indices[team.name] = pick_idx
+
     def draft_player(self, captain_id: int, target_user_id: int) -> PugPhase:
         """Active captain drafts an eligible player, who then picks their class."""
         if not self.can_draft_next_player():
@@ -476,19 +484,9 @@ class PugSession:
         if not any(p.user_id == target_user_id for p in eligible):
             raise PugError(f"Must pick from: {tier_label or 'eligible players'}.")
 
-        team = self.active_team
-        pick_idx = self.draft_picks_made
-        self.unpicked_ids.remove(target_user_id)
-        self.draft_picks_made += 1
-
-        # If only 1 class remains open on the picking team, assign it automatically
-        open_classes = team.open_classes()
-        if len(open_classes) == 1:
-            team.roster[open_classes[0]] = self.players[target_user_id]
-        else:
-            self.pending_class_picks[team.name] = target_user_id
-            self.pending_pick_indices[team.name] = pick_idx
-
+        self._assign_drafted_player(
+            self.active_team, target_user_id, self.draft_picks_made
+        )
         return self._sync_draft_state()
 
     def draft_pick_schedule(self) -> list[str]:
@@ -539,25 +537,22 @@ class PugSession:
         return "RED" if len(self.blu.roster) >= self.team_size else "BLU"
 
     def _sync_draft_state(self) -> PugPhase:
-        """Advance draft phase, auto-placing the last player once their team is ready."""
-        if len(self.unpicked_ids) == 1:
+        """Advance draft phase, auto-skipping forced single-option player/class picks."""
+        while self.unpicked_ids:
             next_team_name = self._team_for_pick_index(self.draft_picks_made)
-            next_team = self.team_by_name(next_team_name)
-            last_uid = self.unpicked_ids[0]
-            blocked_by_tadpole = (
-                self._has_pending_tadpole()
-                and not self.players[last_uid].is_tadpole
+            if next_team_name in self.pending_class_picks:
+                break
+            _, eligible = self.eligible_draft_players()
+            if len(eligible) != 1:
+                break
+            target = eligible[0]
+            if self._has_pending_tadpole() and not target.is_tadpole:
+                break
+            self._assign_drafted_player(
+                self.team_by_name(next_team_name),
+                target.user_id,
+                self.draft_picks_made,
             )
-            if next_team_name not in self.pending_class_picks and not blocked_by_tadpole:
-                pick_idx = self.draft_picks_made
-                self.unpicked_ids.pop(0)
-                self.draft_picks_made += 1
-                open_classes = next_team.open_classes()
-                if len(open_classes) == 1:
-                    next_team.roster[open_classes[0]] = self.players[last_uid]
-                else:
-                    self.pending_class_picks[next_team_name] = last_uid
-                    self.pending_pick_indices[next_team_name] = pick_idx
 
         if not self.unpicked_ids and not self.pending_class_picks:
             self.phase = PugPhase.MAP_VOTE
