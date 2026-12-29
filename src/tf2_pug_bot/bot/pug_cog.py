@@ -25,6 +25,8 @@ from tf2_pug_bot.bot.map_cards import (
     render_map_vote_grid_strips,
     render_map_vote_result_banner,
 )
+from tf2_pug_bot.bot.planner_manager import PlanManager
+from tf2_pug_bot.bot.planner_ui import PLAN_EMBED_TITLE_PREFIX
 from tf2_pug_bot.bot.views import (
     MapVoteGridLayoutView,
     QueueNudgeView,
@@ -39,6 +41,7 @@ from tf2_pug_bot.bot.voice import (
 from tf2_pug_bot.config import BotConfig
 from tf2_pug_bot.pug.engine import PugError, PugSession
 from tf2_pug_bot.pug.history import PugHistoryStore
+from tf2_pug_bot.pug.planner import PugPlanStore
 from tf2_pug_bot.pug.models import (
     DraftOrder,
     Player,
@@ -121,7 +124,7 @@ def is_stale_pug_message(msg: discord.Message, bot_user_id: int) -> bool:
             or "**your turn**" in content
         )
     title = msg.embeds[0].title or ""
-    if title.startswith(("🏁 Finished", "🏁 PUG Finished")):
+    if title.startswith(("🏁 Finished", "🏁 PUG Finished", PLAN_EMBED_TITLE_PREFIX)):
         return False
     if msg.components:
         return True
@@ -222,6 +225,7 @@ class PugCog(commands.Cog):
         rcon: SourceRconClient,
         history: PugHistoryStore,
         logstf: LogsTfClient | None = None,
+        planner: PlanManager | None = None,
     ) -> None:
         self.bot = bot
         self.config = config
@@ -229,6 +233,9 @@ class PugCog(commands.Cog):
         self.rcon = rcon
         self.history = history
         self.logstf = logstf or LogsTfClient()
+        self.planner = planner or PlanManager(
+            bot, config, PugPlanStore(config.plans_file)
+        )
         self.map_thumbnails = MapThumbnailStore(
             thumbnails_dir=config.map_thumbnails_dir,
             cache_dir=config.map_thumbnail_cache_dir,
@@ -333,9 +340,11 @@ class PugCog(commands.Cog):
         await self._sync_vc_status(
             channel.guild, primary, next_queue=next_queue, force=force_vc
         )
-        await self.live_events.sync(
+        created_live = await self.live_events.sync(
             channel.guild, channel.name, primary, next_queue=next_queue
         )
+        if created_live:
+            await self.planner.on_live_event_started(channel.guild)
 
     def _schedule_presence_sync(
         self,
@@ -495,6 +504,7 @@ class PugCog(commands.Cog):
             vc = self.bot.get_channel(self.config.lobby_voice_channel_id)
             if isinstance(vc, discord.VoiceChannel):
                 await set_lobby_vc_status(vc.guild, self.config, None)
+        await self.planner.close()
         await self.live_events.end_all()
         await self.serveme.close()
         await self.logstf.close()
@@ -543,14 +553,18 @@ class PugCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
-        """Clean up stale queue messages and auto-open a fresh queue in PUG_CHANNEL_ID."""
+        """Start planner ticker, clean up stale queue messages, and auto-open queue in PUG_CHANNEL_ID."""
+        await self.planner.start()
         if self.config.pug_channel_id is None:
             return
         if self.config.pug_channel_id in self.channels:
             return
         channel = self.bot.get_channel(self.config.pug_channel_id)
         if isinstance(channel, discord.TextChannel):
-            await self._cleanup_stale_messages(channel)
+            await self._cleanup_stale_messages(
+                channel,
+                exclude_ids=self.planner.active_message_ids(channel.id),
+            )
             if self.bot.user is not None:
                 await self.live_events.cleanup_stale(channel.guild, self.bot.user.id)
             logger.info("Opening self-starting PUG queue in #%s", channel.name)
@@ -3161,12 +3175,22 @@ class PugCog(commands.Cog):
         )
         await self._cleanup_stale_messages(
             interaction.channel,
-            exclude_ids=self._live_message_ids(interaction.channel.id),
+            exclude_ids=(
+                self._live_message_ids(interaction.channel.id)
+                | self.planner.active_message_ids(interaction.channel.id)
+            ),
         )
         await self.open_new_queue(
             interaction.channel,
             defer_ready_up=(interaction.channel.id in self.live_matches),
         )
+
+    @pug_group.command(
+        name="plan",
+        description="Open an interactive setup wizard to post a PUG RSVP interest poll",
+    )
+    async def cmd_plan(self, interaction: discord.Interaction) -> None:
+        await self.planner.open_setup_wizard(interaction)
 
     @pug_group.command(name="start", description="Open a new Highlander PUG queue")
     @app_commands.describe(
@@ -3218,7 +3242,10 @@ class PugCog(commands.Cog):
         await interaction.response.send_message("Opening PUG queue...", ephemeral=True)
         await self._cleanup_stale_messages(
             interaction.channel,
-            exclude_ids=self._live_message_ids(interaction.channel.id),
+            exclude_ids=(
+                self._live_message_ids(interaction.channel.id)
+                | self.planner.active_message_ids(interaction.channel.id)
+            ),
         )
         await self.open_new_queue(
             interaction.channel,

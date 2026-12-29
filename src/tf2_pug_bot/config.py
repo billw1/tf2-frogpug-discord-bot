@@ -35,6 +35,14 @@ DEFAULT_CLASS_EMOJI_NAMES: dict[str, str] = {
 
 DEFAULT_MAP_VOTE_RECENCY_WEIGHTS: tuple[float, ...] = (0.5, 0.75)
 
+DEFAULT_PLANNER_SLOTS: tuple[str, ...] = (
+    "18:00",
+    "19:00",
+    "20:00",
+    "21:00",
+    "22:00",
+)
+
 
 def _optional_int_env(name: str) -> int | None:
     raw = os.getenv(name, "").strip()
@@ -115,6 +123,7 @@ class BotConfig:
     reuse_server: bool = True
 
     pug_channel_id: int | None = None
+    plan_channel_id: int | None = None
     lobby_voice_channel_id: int | None = None
     blu_voice_channel_id: int | None = None
     red_voice_channel_id: int | None = None
@@ -157,6 +166,35 @@ class BotConfig:
 
     map_pool: tuple[str, ...] = field(default_factory=lambda: DEFAULT_MAP_POOL)
     history_file: Path = field(default_factory=lambda: Path("data") / "history.json")
+    plans_file: Path = field(default_factory=lambda: Path("data") / "plans.json")
+
+    planner_timezone: str = "Australia/Sydney"
+    planner_default_slots: tuple[str, ...] = DEFAULT_PLANNER_SLOTS
+    planner_ping_role: str = "Pugger"
+    planner_min_rsvps: int = 0
+    planner_confident_rsvps: int = 0
+    planner_announce_before_minutes: int = 60
+    planner_reminder_before_minutes: int = 15
+    planner_fill_ping_cooldown_minutes: int = 15
+
+    @property
+    def effective_planner_min_rsvps(self) -> int:
+        """Return effective minimum RSVPs for deadline auto-announce."""
+        max_players = max(2, self.team_size * 2)
+        if self.planner_min_rsvps > 0:
+            return self.planner_min_rsvps
+        return min(max_players, max(2, round(max_players * 0.78)))
+
+    @property
+    def effective_planner_confident_rsvps(self) -> int:
+        """Return effective high-confidence RSVP threshold for early auto-announce."""
+        max_players = max(2, self.team_size * 2)
+        base = (
+            self.planner_confident_rsvps
+            if self.planner_confident_rsvps > 0
+            else max_players
+        )
+        return max(self.effective_planner_min_rsvps, base)
 
     def config_keyword_for_map(self, map_name: str) -> str:
         """Return the Ozfortress HL config keyword matching the given TF2 map."""
@@ -235,6 +273,21 @@ class BotConfig:
             if str(k).strip() and str(v).strip()
         }
 
+        found_plan_slots, raw_plan_slots = _section_val(
+            toml_data, "planner", "default_slots"
+        )
+        if found_plan_slots and isinstance(raw_plan_slots, list):
+            planner_default_slots = tuple(
+                str(s).strip() for s in raw_plan_slots if str(s).strip()
+            ) or DEFAULT_PLANNER_SLOTS
+        else:
+            raw_slots_env = os.getenv("PLANNER_DEFAULT_SLOTS", "").strip()
+            planner_default_slots = (
+                tuple(s.strip() for s in raw_slots_env.split(",") if s.strip())
+                if raw_slots_env
+                else DEFAULT_PLANNER_SLOTS
+            )
+
         return cls(
             discord_token=os.getenv("DISCORD_TOKEN", "").strip(),
             serveme_api_key=os.getenv("SERVEME_API_KEY", "").strip(),
@@ -265,6 +318,9 @@ class BotConfig:
             ),
             pug_channel_id=_pick_optional_id(
                 toml_data, "discord", "pug_channel_id", "PUG_CHANNEL_ID"
+            ),
+            plan_channel_id=_pick_optional_id(
+                toml_data, "discord", "plan_channel_id", "PLAN_CHANNEL_ID"
             ),
             lobby_voice_channel_id=_pick_optional_id(
                 toml_data, "discord", "lobby_voice_channel_id", "LOBBY_VOICE_CHANNEL_ID"
@@ -365,6 +421,60 @@ class BotConfig:
             map_thumbnails_dir=map_thumbnails_dir,
             map_thumbnails=map_thumbnails,
             map_pool=map_pool,
+            planner_timezone=_pick_str(
+                toml_data, "planner", "timezone", "PLANNER_TIMEZONE", "Australia/Sydney"
+            )
+            or "Australia/Sydney",
+            planner_default_slots=planner_default_slots,
+            planner_ping_role=_pick_str(
+                toml_data, "planner", "ping_role", "PLANNER_PING_ROLE", "Pugger"
+            ),
+            planner_min_rsvps=max(
+                0,
+                _pick_int(
+                    toml_data, "planner", "min_rsvps", "PLANNER_MIN_RSVPS", 0
+                ),
+            ),
+            planner_confident_rsvps=max(
+                0,
+                _pick_int(
+                    toml_data,
+                    "planner",
+                    "confident_rsvps",
+                    "PLANNER_CONFIDENT_RSVPS",
+                    0,
+                ),
+            ),
+            planner_announce_before_minutes=max(
+                1,
+                _pick_int(
+                    toml_data,
+                    "planner",
+                    "announce_before_minutes",
+                    "PLANNER_ANNOUNCE_BEFORE_MINUTES",
+                    60,
+                ),
+            ),
+            planner_reminder_before_minutes=max(
+                1,
+                _pick_int(
+                    toml_data,
+                    "planner",
+                    "reminder_before_minutes",
+                    "PLANNER_REMINDER_BEFORE_MINUTES",
+                    15,
+                ),
+            ),
+            planner_fill_ping_cooldown_minutes=max(
+                0,
+                _pick_int(
+                    toml_data,
+                    "planner",
+                    "fill_ping_cooldown_minutes",
+                    "PLANNER_FILL_PING_COOLDOWN_MINUTES",
+                    15,
+                ),
+            ),
         )
 
     @classmethod

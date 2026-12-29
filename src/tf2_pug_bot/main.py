@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import sys
 
 import discord
 from discord.ext import commands
 
+from tf2_pug_bot.bot.planner_manager import PlanManager
 from tf2_pug_bot.bot.pug_cog import PugCog
 from tf2_pug_bot.config import BotConfig
 from tf2_pug_bot.pug.history import PugHistoryStore
+from tf2_pug_bot.pug.planner import PugPlanStore
 from tf2_pug_bot.serveme.client import ServemeClient
 from tf2_pug_bot.serveme.rcon import SourceRconClient
 
@@ -18,6 +22,22 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger(__name__)
+
+
+def _disable_windows_quick_edit() -> None:
+    """Disable Windows Console QuickEdit Mode so clicking the window cannot freeze stdout."""
+    if sys.platform != "win32":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            # Clear ENABLE_QUICK_EDIT_MODE (0x0040) and set ENABLE_EXTENDED_FLAGS (0x0080)
+            new_mode = (mode.value & ~0x0040) | 0x0080
+            kernel32.SetConsoleMode(handle, new_mode)
+    except Exception:
+        pass
 
 
 class HighlanderPugBot(commands.Bot):
@@ -38,13 +58,19 @@ class HighlanderPugBot(commands.Bot):
         )
         rcon = SourceRconClient()
         history = PugHistoryStore(self.config.history_file)
-        await self.add_cog(PugCog(self, self.config, serveme, rcon, history))
+        plan_store = PugPlanStore(self.config.plans_file)
+        planner = PlanManager(self, self.config, plan_store)
+        planner.register_persistent_views()
+        await self.add_cog(
+            PugCog(self, self.config, serveme, rcon, history, planner=planner)
+        )
         synced = await self.tree.sync()
         logger.info("Synced %d global application command(s).", len(synced))
 
 
 def run() -> None:
     """Load secrets from `.env` and settings from `settings.toml`, then start the bot."""
+    _disable_windows_quick_edit()
     config = BotConfig.load()
     if not config.discord_token:
         raise SystemExit(

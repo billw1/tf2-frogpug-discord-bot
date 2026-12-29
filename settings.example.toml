@@ -4,6 +4,8 @@
 [discord]
 # Set to 0 to leave unset. Copy channel IDs via Discord Developer Mode.
 pug_channel_id = 0
+# Optional default channel for /pug plan RSVP polls (0 = post in whichever channel /pug plan is run in)
+plan_channel_id = 0
 lobby_voice_channel_id = 0
 blu_voice_channel_id = 0
 red_voice_channel_id = 0
@@ -90,3 +92,21 @@ thumbnails_dir = "assets/maps"
 # and fall back to stylized generated cards if unreachable.
 # pl_upward = "https://example.com/pl_upward.jpg"
 # koth_product = "https://example.com/koth_product.jpg"
+
+[planner]
+# Canonical IANA timezone used to parse time slots (embed displays both AEDT/AEST and each viewer's local time)
+timezone = "Australia/Sydney"
+# Default time slots offered in /pug plan (24h HH:MM or 12h like "6pm")
+default_slots = ["18:00", "19:00", "20:00", "21:00", "22:00"]
+# Discord role name to ping when posting a poll or clicking "Call for Fills" (blank = disabled)
+ping_role = "Pugger"
+# Minimum RSVPs for the leading slot to auto-announce before start (0 = auto-scale: ~78% of max players, 14 for 9v9)
+min_rsvps = 0
+# High-confidence RSVP count to auto-announce immediately (0 = full PUG: 2 * team_size, 18 for 9v9)
+confident_rsvps = 0
+# Minutes before a slot's start time to auto-announce if it leads and meets min_rsvps
+announce_before_minutes = 60
+# Minutes before an announced slot's start time to ping that slot's RSVPs
+reminder_before_minutes = 15
+# Cooldown in minutes for the host "Call for Fills" role ping button
+fill_ping_cooldown_minutes = 15

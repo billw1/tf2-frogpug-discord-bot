@@ -1907,7 +1907,8 @@ async def test_live_discord_event_recovers_from_finished_event_403() -> None:
     for uid in (1, 2, 3):
         session.add_player(Player(uid, f"P{uid}"))
 
-    await mgr.sync(guild, "pugbot", session)
+    created = await mgr.sync(guild, "pugbot", session)
+    assert created is True
     guild.create_scheduled_event.assert_awaited_once()
     assert mgr._events[guild.id] is started_ev
     assert mgr._titles[guild.id] == "Highlander PUG (3/18)"

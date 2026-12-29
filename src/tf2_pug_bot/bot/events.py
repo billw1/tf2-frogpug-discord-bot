@@ -87,10 +87,13 @@ class LiveEventManager:
         session: PugSession | None,
         *,
         next_queue: PugSession | None = None,
-    ) -> None:
-        """Ensure the guild's live event matches `session` (or is ended when below threshold)."""
+    ) -> bool:
+        """Ensure the guild's live event matches `session` (or is ended when below threshold).
+
+        Returns True when a new live ScheduledEvent was just created.
+        """
         if guild is None or self.config.live_event_min_players <= 0:
-            return
+            return False
 
         title = (
             format_live_event_title(
@@ -106,16 +109,16 @@ class LiveEventManager:
         if title is None:
             if existing is not None:
                 await self._end_event(guild.id, existing)
-            return
+            return False
 
         if existing is not None:
             if self._titles.get(guild.id) == title:
-                return
+                return False
             try:
                 updated = await existing.edit(name=title)
                 self._events[guild.id] = updated or existing
                 self._titles[guild.id] = title
-                return
+                return False
             except discord.NotFound:
                 self._events.pop(guild.id, None)
                 self._titles.pop(guild.id, None)
@@ -129,10 +132,10 @@ class LiveEventManager:
                     self._titles.pop(guild.id, None)
                 else:
                     logger.warning("Failed to update live Discord event: %s", exc)
-                    return
+                    return False
             except discord.HTTPException as exc:
                 logger.warning("Failed to update live Discord event: %s", exc)
-                return
+                return False
 
         start_time = datetime.now(timezone.utc) + timedelta(seconds=15)
         end_time = start_time + timedelta(hours=4)
@@ -150,8 +153,10 @@ class LiveEventManager:
             started = await event.start()
             self._events[guild.id] = started or event
             self._titles[guild.id] = title
+            return True
         except (discord.Forbidden, discord.HTTPException) as exc:
             logger.warning("Failed to start live Discord event: %s", exc)
+            return False
 
     async def cleanup_stale(
         self, guild: discord.Guild | None, bot_user_id: int | None

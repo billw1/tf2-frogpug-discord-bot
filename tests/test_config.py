@@ -78,3 +78,53 @@ class_emoji_mode = true
     assert cfg.class_emoji_mode is True
     assert cfg.class_emoji_names["Demoman"] == "demo"
     assert cfg.class_emoji_names["Engineer"] == "engi"
+
+
+def test_load_planner_settings_and_autoscaling(tmp_path: Path, monkeypatch) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("DISCORD_TOKEN=tok\n", encoding="utf-8")
+
+    # Auto-scaled defaults for 9v9 (18 players)
+    cfg_9v9 = BotConfig(team_size=9)
+    assert cfg_9v9.effective_planner_min_rsvps == 14
+    assert cfg_9v9.effective_planner_confident_rsvps == 18
+
+    # Auto-scaled defaults for dev 2v2 (4 players)
+    cfg_2v2 = BotConfig(team_size=2)
+    assert cfg_2v2.effective_planner_min_rsvps == 3
+    assert cfg_2v2.effective_planner_confident_rsvps == 4
+
+    settings_file = tmp_path / "settings.toml"
+    settings_file.write_text(
+        """
+[discord]
+plan_channel_id = 444555666
+
+[pug]
+team_size = 9
+
+[planner]
+timezone = "Australia/Sydney"
+default_slots = ["19:00", "20:00", "21:00"]
+ping_role = "Pugger"
+min_rsvps = 15
+confident_rsvps = 18
+announce_before_minutes = 45
+reminder_before_minutes = 20
+fill_ping_cooldown_minutes = 10
+""".strip(),
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("PLAN_CHANNEL_ID", raising=False)
+    cfg = BotConfig.load(env_path=env_file, settings_path=settings_file)
+    assert cfg.plan_channel_id == 444555666
+    assert cfg.planner_timezone == "Australia/Sydney"
+    assert cfg.planner_default_slots == ("19:00", "20:00", "21:00")
+    assert cfg.planner_ping_role == "Pugger"
+    assert cfg.effective_planner_min_rsvps == 15
+    assert cfg.effective_planner_confident_rsvps == 18
+    assert cfg.planner_announce_before_minutes == 45
+    assert cfg.planner_reminder_before_minutes == 20
+    assert cfg.planner_fill_ping_cooldown_minutes == 10
+
