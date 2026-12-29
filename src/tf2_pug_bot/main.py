@@ -51,7 +51,7 @@ def run() -> None:
             "DISCORD_TOKEN is missing. Copy .env.example to .env and fill in your credentials."
         )
     bot = HighlanderPugBot(config)
-    bot.run(config.discord_token)
+    bot.run(config.discord_token, log_handler=None)
 
 
 if __name__ == "__main__":

@@ -119,7 +119,18 @@ class LiveEventManager:
             except discord.NotFound:
                 self._events.pop(guild.id, None)
                 self._titles.pop(guild.id, None)
-            except (discord.Forbidden, discord.HTTPException) as exc:
+            except discord.Forbidden as exc:
+                if getattr(exc, "code", None) == 180000:
+                    logger.info(
+                        "Live Discord event in %s already finished; recreating.",
+                        guild.name,
+                    )
+                    self._events.pop(guild.id, None)
+                    self._titles.pop(guild.id, None)
+                else:
+                    logger.warning("Failed to update live Discord event: %s", exc)
+                    return
+            except discord.HTTPException as exc:
                 logger.warning("Failed to update live Discord event: %s", exc)
                 return
 
@@ -189,5 +200,8 @@ class LiveEventManager:
                 await event.delete()
         except discord.NotFound:
             pass
-        except (discord.Forbidden, discord.HTTPException) as exc:
+        except discord.Forbidden as exc:
+            if getattr(exc, "code", None) != 180000:
+                logger.warning("Failed to end live Discord event: %s", exc)
+        except discord.HTTPException as exc:
             logger.warning("Failed to end live Discord event: %s", exc)

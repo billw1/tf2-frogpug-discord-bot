@@ -1261,13 +1261,14 @@ async def test_live_match_next_queue_blocks_live_players_and_auto_starts_ready_u
     )
     cog.channels[channel.id] = queue_state
 
-    # Player in live match is rejected from joining the Next Queue
+    # Player in live match is rejected from joining the Next Queue (directly via response callback)
     live_member = _make_fake_member(1, "Live1")
     inter_live = _make_fake_interaction(channel, live_member)
     await cog.handle_join(inter_live, channel.id)
     assert 1 not in queue_session.players
-    inter_live.followup.send.assert_awaited_once()
-    assert "live match" in inter_live.followup.send.await_args.args[0].lower()
+    inter_live.response.send_message.assert_awaited_once()
+    assert "live match" in inter_live.response.send_message.await_args.args[0].lower()
+    inter_live.followup.send.assert_not_awaited()
 
     # 4 non-live players fill the Next Queue -> stays in QUEUE and shows Full embed
     for uid in (10, 11, 12, 13):
@@ -1602,3 +1603,317 @@ async def test_vc_status_and_live_event_show_next_queue_count() -> None:
 
     await cog._sync_channel_presence(channel)
     lobby_vc.edit.assert_awaited_once_with(status="Live: pl_upward_f12 • Next: 3/18")
+
+
+async def test_ready_up_18_player_spam_storm_coalesces_edits_and_never_uses_webhook(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugPhase
+
+    cfg = BotConfig(team_size=9, queue_expire_timeout=0, live_event_min_players=0)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 101
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 601
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+    channel.send = AsyncMock(
+        side_effect=lambda *a, **kw: MagicMock(
+            spec=discord.Message, edit=AsyncMock(), delete=AsyncMock()
+        )
+    )
+
+    async def _slow_edit(*args, **kwargs):
+        await asyncio.sleep(0.03)
+
+    pug_msg = MagicMock(spec=discord.Message)
+    pug_msg.edit = AsyncMock(side_effect=_slow_edit)
+    pug_msg.delete = AsyncMock()
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+    # Shorten coalesce interval for fast deterministic test execution
+    cog._refresh_min_interval = 0.08
+
+    session = PugSession(team_size=9)
+    for uid in range(1, 19):
+        session.players[uid] = Player(uid, f"Player{uid}")
+    session.phase = PugPhase.READY_UP
+    state = ChannelPugState(session=session, message=pug_msg)
+    cog.channels[channel.id] = state
+
+    # 17 players each click Ready 10 times concurrently (170 clicks!)
+    # PLUS a non-participant spamming Ready 20 times concurrently (190 total clicks!)
+    interactions = []
+    tasks = []
+    for _ in range(10):
+        for uid in range(1, 18):
+            inter = _make_fake_interaction(channel, _make_fake_member(uid, f"Player{uid}"))
+            interactions.append(inter)
+            tasks.append(cog.handle_ready(inter, channel.id))
+    outsider_interactions = []
+    for _ in range(20):
+        inter = _make_fake_interaction(channel, _make_fake_member(999, "Outsider"))
+        outsider_interactions.append(inter)
+        tasks.append(cog.handle_ready(inter, channel.id))
+
+    await asyncio.gather(*tasks)
+    # Wait for the single coalesced trailing edit to flush
+    if state.refresh_task is not None:
+        await state.refresh_task
+
+    assert len(session.ready_ids) == 17
+    assert session.phase == PugPhase.READY_UP
+    # 170 participant clicks must collapse into at most 2 message edits (leading + 1 trailing)
+    assert 1 <= pug_msg.edit.await_count <= 2
+    # ZERO calls to interaction.followup.send (never hits shared 5/2s application webhook)
+    assert all(i.followup.send.await_count == 0 for i in interactions)
+    assert all(i.followup.send.await_count == 0 for i in outsider_interactions)
+    # Outsider spamming 20 times only gets 1 ephemeral error (rest silently deferred)
+    outsider_errors = sum(
+        i.response.send_message.await_count for i in outsider_interactions
+    )
+    outsider_defers = sum(i.response.defer.await_count for i in outsider_interactions)
+    assert outsider_errors == 1
+    assert outsider_defers == 19
+
+    # 18th player clicks Ready -> transitions immediately to MODE_VOTE
+    edits_before_18 = pug_msg.edit.await_count
+    inter_18 = _make_fake_interaction(channel, _make_fake_member(18, "Player18"))
+    await cog.handle_ready(inter_18, channel.id)
+    assert session.phase == PugPhase.MODE_VOTE
+    assert pug_msg.edit.await_count == edits_before_18 + 1
+
+    # Late Ready clicks after phase moved to MODE_VOTE never trigger edits or followup webhook calls
+    edits_after_mode = pug_msg.edit.await_count
+    late_interactions = [
+        _make_fake_interaction(channel, _make_fake_member(uid, f"Player{uid}"))
+        for uid in range(1, 11)
+        for _ in range(3)
+    ]
+    await asyncio.gather(*(cog.handle_ready(i, channel.id) for i in late_interactions))
+    assert pug_msg.edit.await_count == edits_after_mode
+    assert all(i.followup.send.await_count == 0 for i in late_interactions)
+    # Each of the 10 users gets at most 1 error notice despite 3 spam clicks each
+    assert sum(i.response.send_message.await_count for i in late_interactions) == 10
+    cog._cancel_tasks(state)
+    await cog.cog_unload()
+
+
+async def test_mode_vote_and_map_vote_ignore_duplicate_clicks_and_coalesce_bursts(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugMode, PugPhase
+
+    cfg = BotConfig(team_size=9, queue_expire_timeout=0, live_event_min_players=0)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 102
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 602
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+
+    pug_msg = MagicMock(spec=discord.Message)
+    pug_msg.edit = AsyncMock()
+    pug_msg.delete = AsyncMock()
+    channel.send = AsyncMock(return_value=pug_msg)
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+    cog._refresh_min_interval = 0.08
+    cog._map_vote_refresh_interval = 0.08
+
+    # 1. MODE_VOTE: clicking the same mode 10 times triggers only 1 edit
+    session = PugSession(team_size=9)
+    for uid in range(1, 19):
+        session.players[uid] = Player(uid, f"P{uid}")
+    session.phase = PugPhase.MODE_VOTE
+    state = ChannelPugState(session=session, message=pug_msg)
+    cog.channels[channel.id] = state
+
+    for _ in range(10):
+        inter = _make_fake_interaction(channel, _make_fake_member(1, "P1"))
+        await cog.handle_mode_vote(inter, channel.id, PugMode.RESTRICTED)
+    if state.refresh_task is not None:
+        await state.refresh_task
+    assert pug_msg.edit.await_count == 1
+
+    # 2. MAP_VOTE: duplicate map clicks do zero Pillow renders; 10 concurrent votes coalesce
+    session.phase = PugPhase.MAP_VOTE
+    state.message_is_v2 = True
+    state.v2_grid_filenames = ["map_vote_0.png", "map_vote_1.png"]
+    state.last_edit_monotonic = 0.0
+    pug_msg.edit.reset_mock()
+
+    render_calls = 0
+
+    async def _counting_grid_files(sess):
+        nonlocal render_calls
+        render_calls += 1
+        await asyncio.sleep(0.03)
+        return ["map_vote_0.png", "map_vote_1.png"], []
+
+    cog._build_map_grid_files = AsyncMock(side_effect=_counting_grid_files)
+
+    # Same player clicks pl_upward_f12 8 times -> only 1 Pillow render
+    for _ in range(8):
+        inter = _make_fake_interaction(channel, _make_fake_member(1, "P1"))
+        await cog.handle_map_vote(inter, channel.id, "pl_upward_f12")
+    if state.refresh_task is not None:
+        await state.refresh_task
+    assert render_calls == 1
+    assert pug_msg.edit.await_count == 1
+
+    # 10 different players vote simultaneously -> coalesced into <= 2 additional renders/edits
+    render_calls = 0
+    pug_msg.edit.reset_mock()
+    state.last_edit_monotonic = 0.0
+    await asyncio.gather(
+        *(
+            cog.handle_map_vote(
+                _make_fake_interaction(channel, _make_fake_member(uid, f"P{uid}")),
+                channel.id,
+                "koth_product_final" if uid % 2 == 0 else "pl_upward_f12",
+            )
+            for uid in range(2, 12)
+        )
+    )
+    if state.refresh_task is not None:
+        await state.refresh_task
+    assert len(session.map_votes) == 11
+    assert 1 <= render_calls <= 2
+    assert 1 <= pug_msg.edit.await_count <= 2
+    cog._cancel_tasks(state)
+    await cog.cog_unload()
+
+
+async def test_cmd_cancel_reopens_queue_even_if_interaction_reply_fails(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugPhase
+
+    cfg = BotConfig(team_size=9, queue_expire_timeout=0, live_event_min_players=0)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 103
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 603
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.send = AsyncMock(
+        side_effect=lambda *a, **kw: MagicMock(
+            spec=discord.Message, edit=AsyncMock(), delete=AsyncMock()
+        )
+    )
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+    cog.auto_reopen_channels.add(channel.id)
+
+    old_session = PugSession(team_size=9)
+    old_session.add_player(Player(1, "P1"))
+    old_msg = MagicMock(spec=discord.Message, edit=AsyncMock(), delete=AsyncMock())
+    old_state = ChannelPugState(session=old_session, message=old_msg)
+    cog.channels[channel.id] = old_state
+
+    admin = _make_fake_member(999, "Host", is_admin=True)
+    inter = _make_fake_interaction(channel, admin)
+    inter.response.is_done = MagicMock(side_effect=[False, True])
+    resp = MagicMock(status=404, reason="Not Found")
+    inter.followup.send = AsyncMock(
+        side_effect=discord.NotFound(resp, {"code": 10062, "message": "Unknown interaction"})
+    )
+
+    await cog.cmd_cancel.callback(cog, inter, target=None)
+
+    inter.response.defer.assert_awaited_once_with(ephemeral=True)
+    old_msg.delete.assert_awaited_once()
+    assert old_session.phase == PugPhase.CANCELLED
+    # Fresh queue MUST still be opened even though followup.send raised 10062
+    assert channel.id in cog.channels
+    assert cog.channels[channel.id] is not old_state
+    assert cog.channels[channel.id].session.phase == PugPhase.QUEUE
+    cog._cancel_tasks(cog.channels[channel.id])
+    await cog.cog_unload()
+
+
+async def test_live_discord_event_recovers_from_finished_event_403() -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.bot.events import LiveEventManager
+    from tf2_pug_bot.pug.models import Player
+
+    mgr = LiveEventManager(BotConfig(live_event_min_players=2))
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = 200
+    guild.name = "FrogPUGs"
+
+    resp_403 = MagicMock(status=403, reason="Forbidden")
+    finished_err = discord.Forbidden(
+        resp_403, {"code": 180000, "message": "Cannot update a finished event"}
+    )
+
+    old_ev = MagicMock(spec=discord.ScheduledEvent)
+    old_ev.status = discord.EventStatus.active
+    old_ev.edit = AsyncMock(side_effect=finished_err)
+    old_ev.end = AsyncMock(side_effect=finished_err)
+
+    new_ev = MagicMock(spec=discord.ScheduledEvent)
+    new_ev.status = discord.EventStatus.scheduled
+    started_ev = MagicMock(spec=discord.ScheduledEvent)
+    started_ev.status = discord.EventStatus.active
+    started_ev.edit = AsyncMock(return_value=started_ev)
+    started_ev.end = AsyncMock(side_effect=finished_err)
+    new_ev.start = AsyncMock(return_value=started_ev)
+    guild.create_scheduled_event = AsyncMock(return_value=new_ev)
+
+    mgr._events[guild.id] = old_ev
+    mgr._titles[guild.id] = "Highlander PUG (2/18)"
+
+    session = PugSession(team_size=9)
+    for uid in (1, 2, 3):
+        session.add_player(Player(uid, f"P{uid}"))
+
+    await mgr.sync(guild, "pugbot", session)
+    guild.create_scheduled_event.assert_awaited_once()
+    assert mgr._events[guild.id] is started_ev
+    assert mgr._titles[guild.id] == "Highlander PUG (3/18)"
+
+    # Ending an already-finished event clears state cleanly without raising
+    session.remove_player(3)
+    session.remove_player(2)
+    await mgr.sync(guild, "pugbot", session)
+    assert guild.id not in mgr._events
