@@ -113,6 +113,7 @@ class BotConfig:
     hl_whitelist_keyword: str = ""
     tournament_readymode: int = 0
     reuse_server: bool = True
+    auto_extend_server: bool = True
 
     pug_channel_id: int | None = None
     lobby_voice_channel_id: int | None = None
@@ -265,6 +266,13 @@ class BotConfig:
             ),
             reuse_server=_pick_bool(
                 toml_data, "serveme", "reuse_server", "REUSE_SERVER", True
+            ),
+            auto_extend_server=_pick_bool(
+                toml_data,
+                "serveme",
+                "auto_extend_server",
+                "AUTO_EXTEND_SERVER",
+                True,
             ),
             pug_channel_id=_pick_optional_id(
                 toml_data, "discord", "pug_channel_id", "PUG_CHANNEL_ID"

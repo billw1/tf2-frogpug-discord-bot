@@ -44,6 +44,7 @@ draft_pick = 75
 [serveme]
 tournament_readymode = 1
 reuse_server = false
+auto_extend_server = false
 
 [dev]
 dev_mode = true
@@ -79,6 +80,7 @@ class_emoji_mode = true
     assert cfg.draft_pick_timeout == 75
     assert cfg.tournament_readymode == 1
     assert cfg.reuse_server is False
+    assert cfg.auto_extend_server is False
     assert cfg.dev_mode is True
     assert cfg.mock_serveme is True
     assert cfg.class_emoji_mode is True
@@ -89,3 +91,4 @@ class_emoji_mode = true
     assert default_cfg.captain_banned_role_name == "Captain Banned"
     assert default_cfg.mode_vote is False
     assert default_cfg.restricted_max_tadpoles == 4
+    assert default_cfg.auto_extend_server is True

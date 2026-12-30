@@ -2426,3 +2426,297 @@ async def test_captain_banned_role_parsing_live_sync_and_volunteer_rejection(
     assert session.captain_volunteers == []
 
     await cog.cog_unload()
+
+
+async def test_reuse_server_auto_extends_low_time_reservation(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugPhase, ServerInfo
+
+    now = datetime.now(timezone.utc)
+    low_end = now + timedelta(minutes=30)
+    extended_end = low_end + timedelta(hours=1)
+
+    existing_srv = ServerInfo(
+        reservation_id=401,
+        server_name="AU Sydney #1",
+        ip_and_port="103.1.2.3:27015",
+        password="pw",
+        rcon="rconpw",
+        ends_at=low_end,
+    )
+
+    cfg = BotConfig(
+        team_size=2,
+        reuse_server=True,
+        auto_extend_server=True,
+        mock_serveme=False,
+        dm_connect=False,
+        queue_expire_timeout=0,
+    )
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 88
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 999
+    channel.guild.voice_channels = []
+    channel.guild.emojis = []
+    sent_msg = MagicMock(spec=discord.Message, edit=AsyncMock(), delete=AsyncMock())
+    channel.send = AsyncMock(return_value=sent_msg)
+
+    serveme = MagicMock()
+    serveme.check_reservation = AsyncMock(return_value=(True, low_end))
+    serveme.extend_reservation = AsyncMock(return_value=extended_end)
+    serveme.book_server = AsyncMock()
+    serveme.end_reservation = AsyncMock()
+    serveme.close = AsyncMock()
+
+    rcon = MagicMock()
+    rcon.configure_for_map = AsyncMock(return_value=["ok"])
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=serveme,
+        rcon=rcon,
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+    cog.active_servers[channel.id] = existing_srv
+
+    session = PugSession(team_size=2)
+    session.add_player(Player(1, "Alice"))
+    session.add_player(Player(2, "Bob"))
+    session.phase = PugPhase.BOOKING
+    session.selected_map = "koth_product_final"
+
+    state = ChannelPugState(
+        session=session,
+        message=MagicMock(spec=discord.Message, edit=AsyncMock(), delete=AsyncMock()),
+    )
+    cog.channels[channel.id] = state
+
+    await cog._book_and_go_live(channel, state)
+
+    serveme.extend_reservation.assert_awaited_once_with(401)
+    serveme.book_server.assert_not_awaited()
+    serveme.end_reservation.assert_not_awaited()
+    rcon.configure_for_map.assert_awaited_once()
+    assert state.reused_server is True
+    assert existing_srv.ends_at == extended_end
+    assert session.server is existing_srv
+
+    await cog.cog_unload()
+
+
+async def test_reuse_server_rebooks_fresh_when_low_time_cannot_extend(
+    tmp_path: Path,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugPhase, ServerInfo
+    from tf2_pug_bot.serveme.client import ServemeAPIError
+
+    now = datetime.now(timezone.utc)
+    low_end = now + timedelta(minutes=25)
+    fresh_end = now + timedelta(hours=2)
+
+    existing_srv = ServerInfo(
+        reservation_id=402,
+        server_name="AU Sydney #1",
+        ip_and_port="103.1.2.3:27015",
+        password="pw",
+        rcon="rconpw",
+        ends_at=low_end,
+    )
+    fresh_srv = ServerInfo(
+        reservation_id=403,
+        server_name="AU Melbourne #2",
+        ip_and_port="103.1.2.4:27015",
+        password="pw2",
+        rcon="rconpw2",
+        ends_at=fresh_end,
+    )
+
+    cfg = BotConfig(
+        team_size=2,
+        reuse_server=True,
+        auto_extend_server=True,
+        mock_serveme=False,
+        dm_connect=False,
+        queue_expire_timeout=0,
+    )
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 89
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 999
+    channel.guild.voice_channels = []
+    channel.guild.emojis = []
+    sent_msg = MagicMock(spec=discord.Message, edit=AsyncMock(), delete=AsyncMock())
+    channel.send = AsyncMock(return_value=sent_msg)
+
+    serveme = MagicMock()
+    serveme.check_reservation = AsyncMock(return_value=(True, low_end))
+    serveme.extend_reservation = AsyncMock(
+        side_effect=ServemeAPIError("Server already booked after this slot")
+    )
+    serveme.end_reservation = AsyncMock()
+    serveme.book_server = AsyncMock(return_value=fresh_srv)
+    serveme.close = AsyncMock()
+
+    rcon = MagicMock()
+    rcon.configure_for_map = AsyncMock()
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=serveme,
+        rcon=rcon,
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+    cog.active_servers[channel.id] = existing_srv
+
+    session = PugSession(team_size=2)
+    session.add_player(Player(1, "Alice"))
+    session.add_player(Player(2, "Bob"))
+    session.phase = PugPhase.BOOKING
+    session.selected_map = "pl_upward_f12"
+
+    state = ChannelPugState(
+        session=session,
+        message=MagicMock(spec=discord.Message, edit=AsyncMock(), delete=AsyncMock()),
+    )
+    cog.channels[channel.id] = state
+
+    await cog._book_and_go_live(channel, state)
+
+    serveme.extend_reservation.assert_awaited_once_with(402)
+    serveme.end_reservation.assert_awaited_once_with(402)
+    rcon.configure_for_map.assert_not_awaited()
+    serveme.book_server.assert_awaited_once()
+    assert state.reused_server is False
+    assert session.server is fresh_srv
+    assert cog.active_servers[channel.id] is fresh_srv
+
+    await cog.cog_unload()
+
+
+async def test_monitor_live_match_auto_extends_and_warns_once_on_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import PugPhase, ServerInfo
+    from tf2_pug_bot.serveme.client import ServemeAPIError
+
+    # Speed up asyncio.sleep inside _monitor_live_match
+    real_sleep = asyncio.sleep
+
+    async def _fast_sleep(_seconds: float) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr("tf2_pug_bot.bot.pug_cog.asyncio.sleep", _fast_sleep)
+
+    now = datetime.now(timezone.utc)
+    low_end = now + timedelta(minutes=15)
+    extended_end = low_end + timedelta(hours=1)
+
+    srv = ServerInfo(
+        reservation_id=555,
+        server_name="AU Sydney #3",
+        ip_and_port="103.1.2.5:27015",
+        password="pw",
+        rcon="rconpw",
+        ends_at=low_end,
+        sdr_ip_and_port="162.254.199.10:42808",
+    )
+
+    cfg = BotConfig(
+        team_size=2,
+        auto_extend_server=True,
+        match_poll_interval=1,
+        match_start_grace_seconds=9999,
+    )
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 90
+    channel.name = "pugbot"
+    channel.send = AsyncMock()
+
+    # Poll 1: 15 min left -> auto-extend succeeds -> ends_at updated to extended_end
+    # Poll 2: simulate later drop to 15 min left again -> auto-extend fails -> warns once
+    # Poll 3: still 15 min left within cooldown -> does NOT retry or warn again, then exit
+    poll_count = 0
+    later_low_end = now + timedelta(minutes=14)
+
+    async def _check_res(_rid: int):
+        nonlocal poll_count
+        poll_count += 1
+        if poll_count == 1:
+            return True, low_end
+        if poll_count == 2:
+            return True, later_low_end
+        state.session.phase = PugPhase.CANCELLED
+        return True, later_low_end
+
+    extend_calls = 0
+
+    async def _extend_res(_rid: int):
+        nonlocal extend_calls
+        extend_calls += 1
+        if extend_calls == 1:
+            return extended_end
+        raise ServemeAPIError("conflict with next booking")
+
+    serveme = MagicMock()
+    serveme.check_reservation = AsyncMock(side_effect=_check_res)
+    serveme.extend_reservation = AsyncMock(side_effect=_extend_res)
+    serveme.close = AsyncMock()
+
+    rcon = MagicMock()
+    rcon.set_logstf_tag = AsyncMock(return_value=["ok"])
+
+    logstf = MagicMock()
+    logstf.find_match_log = AsyncMock(return_value=None)
+    logstf.close = AsyncMock()
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=serveme,
+        rcon=rcon,
+        history=PugHistoryStore(tmp_path / "history.json"),
+        logstf=logstf,
+    )
+    cog._extend_retry_cooldown = 300.0
+
+    session = PugSession(team_size=2)
+    session.selected_map = "koth_product_final"
+    session.mark_live(srv)
+    state = ChannelPugState(session=session)
+
+    await cog._monitor_live_match(
+        channel,
+        state,
+        srv,
+        log_title="FrogPUG #555-1",
+        winning_map="koth_product_final",
+    )
+
+    assert extend_calls == 2
+    assert srv.ends_at == later_low_end
+    # Only warned once for `later_low_end` even though poll 3 saw the same `later_low_end`
+    channel.send.assert_awaited_once()
+    warn_text = channel.send.await_args.args[0]
+    assert "Could not auto-extend" in warn_text
+    assert "AU Sydney #3" in warn_text
+
+    await cog.cog_unload()

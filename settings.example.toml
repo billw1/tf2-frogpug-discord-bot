@@ -67,6 +67,9 @@ tournament_readymode = 0
 # true = keep the server alive between PUGs and switch maps via RCON;
 # false = release the server when each PUG ends and book a fresh one each time
 reuse_server = true
+# true = automatically extend the au.serveme.tf reservation before reusing a low-time server
+# or while a live match is approaching expiry
+auto_extend_server = true
 
 [match_monitor]
 poll_interval = 30

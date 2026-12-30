@@ -8,6 +8,7 @@ import logging
 import random
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 
 import discord
 from discord import app_commands
@@ -48,7 +49,11 @@ from tf2_pug_bot.pug.models import (
     TF2Class,
     parse_class_ban_role,
 )
-from tf2_pug_bot.serveme.client import ServemeAPIError, ServemeClient
+from tf2_pug_bot.serveme.client import (
+    ServemeAPIError,
+    ServemeClient,
+    remaining_minutes,
+)
 from tf2_pug_bot.serveme.logstf import LogsTfClient
 from tf2_pug_bot.serveme.rcon import RconError, SourceRconClient
 
@@ -254,6 +259,10 @@ class PugCog(commands.Cog):
         self._map_vote_refresh_interval: float = 1.75
         self._presence_min_interval: float = 5.0
         self._error_notice_cooldown: float = 4.0
+        self._reuse_extend_threshold_minutes: int = 60
+        self._reuse_min_minutes: int = 45
+        self._live_extend_threshold_minutes: int = 25
+        self._extend_retry_cooldown: float = 300.0
         self._error_notice_timestamps: dict[tuple[int, int, str], float] = {}
         self._presence_tasks: dict[int, asyncio.Task[None]] = {}
         self._presence_dirty: dict[int, bool] = {}
@@ -2088,6 +2097,33 @@ class PugCog(commands.Cog):
     # Server Booking, RCON Reuse, DM Distribution & Match-End Monitor
     # ------------------------------------------------------------------
 
+    async def _try_extend_server(
+        self,
+        server: ServerInfo,
+        *,
+        current_ends_at: datetime | None = None,
+    ) -> tuple[bool, datetime | None, str | None]:
+        """Attempt to extend an active serveme.tf reservation.
+
+        Returns `(extended, latest_ends_at, error_message)`.
+        """
+        prev_ends_at = current_ends_at or server.ends_at
+        try:
+            new_ends_at = await self.serveme.extend_reservation(server.reservation_id)
+        except ServemeAPIError as exc:
+            return False, prev_ends_at, str(exc)
+
+        if new_ends_at is None:
+            _, new_ends_at = await self.serveme.check_reservation(server.reservation_id)
+
+        if new_ends_at is not None and (
+            prev_ends_at is None or new_ends_at > prev_ends_at
+        ):
+            server.ends_at = new_ends_at
+            return True, new_ends_at, None
+
+        return False, new_ends_at or prev_ends_at, "Reservation end time did not increase."
+
     async def _book_and_go_live(
         self, channel: discord.TextChannel, state: ChannelPugState
     ) -> None:
@@ -2126,22 +2162,65 @@ class PugCog(commands.Cog):
 
         # 1. Try reusing an existing active server via Source RCON (when enabled)
         if server is None and existing is not None:
-            is_active = await self.serveme.is_reservation_active(
+            running, ends_at = await self.serveme.check_reservation(
                 existing.reservation_id
             )
-            if is_active:
-                try:
-                    await self.rcon.configure_for_map(
-                        existing, winning_map, config_keyword
+            if running:
+                if ends_at is not None:
+                    existing.ends_at = ends_at
+                rem = remaining_minutes(existing.ends_at)
+                if (
+                    self.config.auto_extend_server
+                    and rem is not None
+                    and rem < self._reuse_extend_threshold_minutes
+                ):
+                    extended, new_ends_at, err = await self._try_extend_server(
+                        existing, current_ends_at=existing.ends_at
                     )
-                    server = existing
-                    reused = True
-                except RconError as exc:
-                    logger.warning(
-                        "RCON reuse failed for reservation %s, booking fresh: %s",
+                    if extended and new_ends_at is not None:
+                        rem = remaining_minutes(new_ends_at)
+                        logger.info(
+                            "Extended reservation %s (%s) before reuse until %s",
+                            existing.reservation_id,
+                            existing.server_name,
+                            new_ends_at.isoformat(),
+                        )
+                    elif err:
+                        logger.warning(
+                            "Could not extend reservation %s (%s) before reuse: %s",
+                            existing.reservation_id,
+                            existing.server_name,
+                            err,
+                        )
+
+                if rem is None or rem >= self._reuse_min_minutes:
+                    try:
+                        await self.rcon.configure_for_map(
+                            existing, winning_map, config_keyword
+                        )
+                        server = existing
+                        reused = True
+                    except RconError as exc:
+                        logger.warning(
+                            "RCON reuse failed for reservation %s, booking fresh: %s",
+                            existing.reservation_id,
+                            exc,
+                        )
+                else:
+                    logger.info(
+                        "Reservation %s (%s) only has %.1f min left and could not be extended; booking fresh.",
                         existing.reservation_id,
-                        exc,
+                        existing.server_name,
+                        rem,
                     )
+                    try:
+                        await self.serveme.end_reservation(existing.reservation_id)
+                    except ServemeAPIError as exc:
+                        logger.warning(
+                            "Failed to end expiring reservation %s before rebooking: %s",
+                            existing.reservation_id,
+                            exc,
+                        )
             if server is None:
                 self.active_servers.pop(channel.id, None)
 
@@ -2437,6 +2516,8 @@ class PugCog(commands.Cog):
             arm_threshold = (
                 1 if self.config.dev_mode else max(2, state.session.team_size)
             )
+            last_extend_attempt: float | None = None
+            extend_warned_ends_at: datetime | None = None
 
             # Give the server ~15s to finish booting or completing changelevel
             await asyncio.sleep(15)
@@ -2485,17 +2566,66 @@ class PugCog(commands.Cog):
                         )
                         return
 
-                # Backup signal 1: serveme.tf reservation expired/ended
-                still_active = await self.serveme.is_reservation_active(
-                    server.reservation_id, min_minutes_remaining=1
+                # Backup signal 1: serveme.tf reservation status & auto-extend
+                running, ends_at = await self.serveme.check_reservation(
+                    server.reservation_id
                 )
-                if not still_active:
+                if ends_at is not None:
+                    server.ends_at = ends_at
+                rem = remaining_minutes(server.ends_at)
+                if not running or (rem is not None and rem < 1):
                     self.active_servers.pop(channel.id, None)
                     await self.finish_live_pug(
                         channel,
                         reason="Server reservation expired.",
                     )
                     return
+
+                if (
+                    self.config.auto_extend_server
+                    and rem is not None
+                    and rem < self._live_extend_threshold_minutes
+                ):
+                    now_mono = time.monotonic()
+                    if (
+                        last_extend_attempt is None
+                        or (now_mono - last_extend_attempt)
+                        >= self._extend_retry_cooldown
+                    ):
+                        last_extend_attempt = now_mono
+                        extended, new_ends_at, err = await self._try_extend_server(
+                            server, current_ends_at=server.ends_at
+                        )
+                        if extended and new_ends_at is not None:
+                            last_extend_attempt = None
+                            extend_warned_ends_at = None
+                            logger.info(
+                                "Auto-extended live reservation %s (%s) until %s",
+                                server.reservation_id,
+                                server.server_name,
+                                new_ends_at.isoformat(),
+                            )
+                        else:
+                            logger.warning(
+                                "Failed to auto-extend live reservation %s (%s): %s",
+                                server.reservation_id,
+                                server.server_name,
+                                err,
+                            )
+                            if (
+                                server.ends_at is not None
+                                and extend_warned_ends_at != server.ends_at
+                            ):
+                                extend_warned_ends_at = server.ends_at
+                                try:
+                                    await channel.send(
+                                        f"⏱️ Could not auto-extend **{server.server_name}** — "
+                                        f"reservation ends <t:{int(server.ends_at.timestamp())}:R>."
+                                    )
+                                except discord.HTTPException as exc:
+                                    logger.warning(
+                                        "Failed to send auto-extend warning: %s", exc
+                                    )
 
                 # Backup signal 2: empty server after grace period (e.g. abandoned match)
                 if time.time() - started_at >= self.config.match_start_grace_seconds:
