@@ -16,6 +16,7 @@ live_event_min_players = 6
 tadpole = "Tadpole"
 experienced = "Experienced"
 pug_host = "Pug Hosts"
+captain_banned = "Captain Banned"
 class_ban_prefix = "⛔"
 
 [pug]

@@ -25,6 +25,7 @@ live_event_min_players = 8
 [roles]
 tadpole = "Newbie"
 experienced = "Vet"
+captain_banned = "No Cap"
 class_ban_prefix = "🚫"
 
 [pug]
@@ -65,6 +66,7 @@ class_emoji_mode = true
     assert cfg.live_event_min_players == 8
     assert cfg.tadpole_role_name == "Newbie"
     assert cfg.experienced_role_name == "Vet"
+    assert cfg.captain_banned_role_name == "No Cap"
     assert cfg.class_ban_role_prefix == "🚫"
     assert cfg.team_size == 3
     assert cfg.draft_order == "alternating"
@@ -84,5 +86,6 @@ class_emoji_mode = true
     assert cfg.class_emoji_names["Engineer"] == "engi"
 
     default_cfg = BotConfig()
+    assert default_cfg.captain_banned_role_name == "Captain Banned"
     assert default_cfg.mode_vote is False
     assert default_cfg.restricted_max_tadpoles == 4

@@ -85,11 +85,11 @@ flowchart TD
 
 - **Always-On Self-Starting Queue (`0/18`) & Next Queue While Live:** Configure `pug_channel_id` in `settings.toml` (or run `/pug setup`) so players can join anytime without a host starting a session. As soon as a match goes **Live**, a **Next Highlander PUG** queue automatically opens right below it in the same channel so players who aren't in the live match can add up early (live match players cannot join). If the next queue fills to `18/18` before the live match ends, it holds until the live match finishes and then automatically starts **Ready-Up**. Stale in-progress messages are cleaned up on startup while archived finished match embeds are preserved.
   - **Presence-Aware Queue Expiry:** Players who are green **Online**, in the **Lobby VC**, or playing **Team Fortress 2** are immune to expiry. Idle/offline players receive a shared **"Still here"** nudge after `90m` (`queue_expire = 5400`) and are removed after a `10m` grace period (`queue_nudge_grace = 600`) if they don't respond.
-  - **Live Role & Nickname Sync:** Changes to Discord roles (`Tadpole`, `Experienced`, `⛔<class>`) and nicknames sync live during queue and draft.
+  - **Live Role & Nickname Sync:** Changes to Discord roles (`Tadpole`, `Experienced`, `Captain Banned`, `⛔<class>`) and nicknames sync live during queue and draft.
   - **Lobby VC Status & Live Discord Scheduled Events:** Displays the current queue count and PUG phase in the Lobby VC status subtitle (restoring it if Discord clears it when the VC empties) and automatically manages a live Discord Scheduled Event once the queue reaches `live_event_min_players` (default `6`).
 - **CS:GO-Style Ready-Up (3m):** Pings all 18 players with **Ready** / **Not Ready** buttons. Declining immediately drops that player and reopens the queue; timing out drops all unready players while keeping ready players queued.
 - **Auto-Mode by Tadpole Count (or Optional Mode Vote):** By default (`mode_vote = false`), Ready-Up skips straight to Captain Volunteer and selects **🔒 Restricted** when `1–4` Tadpoles are in the PUG (configurable via `restricted_max_tadpoles`), or **🔓 Unrestricted** when there are `0` or `5+` Tadpoles. Set `mode_vote = true` in `settings.toml` (or `/pug start mode_vote:true`) to run a 30s **🔒 Restricted** vs **🔓 Unrestricted** vote instead (ties default to **Unrestricted**).
-- **Captain Volunteer (1m) + Random Fallback:** Up to 2 non-Tadpole volunteers (Tadpoles cannot volunteer and are only chosen if no non-Tadpoles remain). The lower-tier captain (`Tadpole < Neither < Experienced`) gets **BLU** (first pick); equal tiers are randomized.
+- **Captain Volunteer (1m) + Random Fallback:** Up to 2 eligible non-Tadpole volunteers (Tadpoles and `Captain Banned` players cannot volunteer; random fallback prefers eligible non-Tadpoles, then Tadpoles, before `Captain Banned` players). The lower-tier captain (`Tadpole < Neither < Experienced`) gets **BLU** (first pick); equal tiers are randomized.
 - **Snake / Alternating Draft with Cross-Team Overlap:**
   - **Configurable Order:** Defaults to **Snake** (`A B B A A B B A ...`) via `draft_order = "snake"` (or `"alternating"` for `A B A B ...`), displayed with a visual pick-order progress bar. In **Restricted** snake drafts with an odd number of Tadpoles, the team taking the extra Tadpole restarts the snake for the remaining players.
   - **Captain Class Pick (120s):** Both captains pick their classes first (captains are not subject to `⛔<class>` bans; random legal auto-pick on timeout).
@@ -134,6 +134,7 @@ Role names and prefixes are configurable under `[roles]` in `settings.toml`:
 | `Tadpole` | Cannot volunteer as captain; blocked from Demo/Sniper; drafted first in Restricted mode; activates matching `⛔<class>` bans |
 | `Experienced` | Higher captain tier (lower tier gets BLU first pick) and auto-draft fallback priority |
 | `Pug Hosts` | Can use host slash commands and **End PUG** / **End Server** buttons (in addition to Administrators) |
+| `Captain Banned` | Cannot volunteer as captain and excluded from random captain selection (unless no non-banned players remain) |
 | `⛔<class>` | Restricted-mode class ban when a Tadpole plays that class (e.g., `⛔scout`, `⛔demo`, `⛔sniper`; supports aliases like `solly`, `engie`, `med`) |
 
 ## Setup
@@ -144,7 +145,7 @@ Role names and prefixes are configurable under `[roles]` in `settings.toml`:
 1. Go to the [Discord Developer Portal](https://discord.com/developers/applications) → **New Application** → **Bot**.
 2. Copy the **Bot Token**.
 3. Under **Privileged Gateway Intents**, enable:
-   - **Server Members Intent** (required to read `Tadpole`, `Experienced`, `Pug Hosts`, and `⛔<class>` roles and sync role updates).
+   - **Server Members Intent** (required to read `Tadpole`, `Experienced`, `Pug Hosts`, `Captain Banned`, and `⛔<class>` roles and sync role updates).
    - **Presence Intent** (required to detect green Online status and Team Fortress 2 activity for queue expiry immunity).
 4. Under **OAuth2 → URL Generator**, select `bot` and `applications.commands`, and grant:
    - `Send Messages`, `Embed Links`, `Attach Files`, `Read Message History`

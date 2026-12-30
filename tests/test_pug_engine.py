@@ -1061,3 +1061,89 @@ def test_auto_mode_respects_custom_restricted_max_tadpoles() -> None:
 
     assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
     assert session.mode == PugMode.UNRESTRICTED
+
+
+def test_captain_banned_cannot_volunteer_or_be_randomly_picked() -> None:
+    # 1, 2 = Captain Banned (even if Experienced), 3, 4 = eligible non-Tadpoles
+    session = PugSession(team_size=2)
+    players = _make_players(
+        4,
+        overrides={
+            1: {"is_experienced": True, "is_captain_banned": True},
+            2: {"is_captain_banned": True},
+        },
+    )
+    for p in players:
+        session.add_player(p)
+    for p in players:
+        session.mark_ready(p.user_id)
+    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
+
+    # Captain-banned players cannot volunteer
+    with pytest.raises(PugError, match="banned from captaining"):
+        session.volunteer_captain(1)
+    with pytest.raises(PugError, match="banned from captaining"):
+        session.volunteer_captain(2)
+
+    # Random fallback MUST choose eligible players (3 & 4), never captain-banned (1 & 2)
+    blu_cap, red_cap = session.finalize_captains(rng=random.Random(123))
+    assert {blu_cap.user_id, red_cap.user_id} == {3, 4}
+
+
+def test_captain_fallback_prefers_tadpoles_over_captain_banned_and_survives_all_banned() -> None:
+    # 1, 2 = Captain Banned non-Tadpoles; 3, 4 = Tadpoles -> pick Tadpoles over Captain Banned
+    session = PugSession(team_size=2)
+    players = _make_players(
+        4,
+        overrides={
+            1: {"is_captain_banned": True},
+            2: {"is_captain_banned": True},
+            3: {"is_tadpole": True},
+            4: {"is_tadpole": True},
+        },
+    )
+    for p in players:
+        session.add_player(p)
+    for p in players:
+        session.mark_ready(p.user_id)
+
+    blu_cap, red_cap = session.finalize_captains(rng=random.Random(7))
+    assert {blu_cap.user_id, red_cap.user_id} == {3, 4}
+
+    # Edge case: all 4 players are Captain Banned -> still assigns 2 captains cleanly without crashing
+    all_banned = PugSession(team_size=2)
+    banned_players = _make_players(
+        4,
+        overrides={
+            1: {"is_captain_banned": True},
+            2: {"is_captain_banned": True},
+            3: {"is_tadpole": True, "is_captain_banned": True},
+            4: {"is_tadpole": True, "is_captain_banned": True},
+        },
+    )
+    for p in banned_players:
+        all_banned.add_player(p)
+    for p in banned_players:
+        all_banned.mark_ready(p.user_id)
+
+    b_cap, r_cap = all_banned.finalize_captains(rng=random.Random(7))
+    assert {b_cap.user_id, r_cap.user_id} == {1, 2}
+
+
+def test_sync_player_removes_newly_captain_banned_volunteer() -> None:
+    session = PugSession(team_size=2)
+    players = _make_players(4)
+    for p in players:
+        session.add_player(p)
+    for p in players:
+        session.mark_ready(p.user_id)
+
+    session.volunteer_captain(1)
+    assert session.captain_volunteers == [1]
+
+    # Admin assigns Captain Banned role mid-volunteer phase
+    assert session.sync_player(Player(1, "Player1", is_captain_banned=True)) is True
+    assert session.captain_volunteers == []
+
+    blu_cap, red_cap = session.finalize_captains(rng=random.Random(0))
+    assert 1 not in {blu_cap.user_id, red_cap.user_id}

@@ -132,17 +132,21 @@ def member_to_player(member: discord.Member, config: BotConfig) -> Player:
     """Convert a Discord guild member and their roles into a PUG Player."""
     is_tadpole = False
     is_experienced = False
+    is_captain_banned = False
     banned: set[TF2Class] = set()
 
-    tadpole_target = config.tadpole_role_name.lower()
-    experienced_target = config.experienced_role_name.lower()
+    tadpole_target = config.tadpole_role_name.strip().lower()
+    experienced_target = config.experienced_role_name.strip().lower()
+    captain_banned_target = config.captain_banned_role_name.strip().lower()
 
     for role in member.roles:
         role_lower = role.name.strip().lower()
-        if role_lower == tadpole_target:
+        if tadpole_target and role_lower == tadpole_target:
             is_tadpole = True
-        elif role_lower == experienced_target:
+        if experienced_target and role_lower == experienced_target:
             is_experienced = True
+        if captain_banned_target and role_lower == captain_banned_target:
+            is_captain_banned = True
         ban_cls = parse_class_ban_role(role.name, config.class_ban_role_prefix)
         if ban_cls is not None:
             banned.add(ban_cls)
@@ -153,6 +157,7 @@ def member_to_player(member: discord.Member, config: BotConfig) -> Player:
         is_tadpole=is_tadpole,
         is_experienced=is_experienced,
         banned_classes=frozenset(banned),
+        is_captain_banned=is_captain_banned,
     )
 
 
@@ -2295,9 +2300,12 @@ class PugCog(commands.Cog):
                             acted = True
 
                 elif session.phase == PugPhase.CAPTAIN_VOLUNTEER:
-                    # One non-Tadpole sim player volunteers, leaving the second slot open for you
+                    # One eligible non-Tadpole sim player volunteers, leaving the second slot open for you
                     eligible_sim = [
-                        uid for uid in sim_ids if not session.players[uid].is_tadpole
+                        uid
+                        for uid in sim_ids
+                        if not session.players[uid].is_tadpole
+                        and not session.players[uid].is_captain_banned
                     ]
                     if eligible_sim and not any(
                         uid < 0 for uid in session.captain_volunteers

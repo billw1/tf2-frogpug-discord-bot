@@ -652,6 +652,7 @@ async def test_live_role_sync_on_member_update_updates_queued_player() -> None:
     )
     msg = MagicMock()
     msg.edit = AsyncMock()
+    msg.delete = AsyncMock()
     state = ChannelPugState(session=session, message=msg)
     cog.channels[88] = state
 
@@ -2346,4 +2347,82 @@ async def test_ready_up_auto_mode_and_draft_ui_mode_notes(tmp_path: Path) -> Non
     assert state_vote.session.phase == PugPhase.MODE_VOTE
 
     cog._cancel_tasks(state_vote)
+    await cog.cog_unload()
+
+
+async def test_captain_banned_role_parsing_live_sync_and_volunteer_rejection(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.bot.pug_cog import member_to_player
+    from tf2_pug_bot.pug.models import Player, PugPhase
+
+    def _role(name: str):
+        r = MagicMock()
+        r.name = name
+        return r
+
+    def _member(uid: int, display_name: str, role_names: list[str], guild):
+        m = MagicMock(spec=discord.Member)
+        m.id = uid
+        m.display_name = display_name
+        m.roles = [_role(n) for n in role_names]
+        m.guild = guild
+        return m
+
+    guild = MagicMock(spec=discord.Guild)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 77
+    channel.name = "pugbot"
+    channel.guild = guild
+    guild.get_channel.return_value = channel
+    guild.emojis = []
+
+    cfg = BotConfig()
+    banned_member = _member(1, "BannedCap", ["Experienced", "captain banned"], guild)
+    parsed = member_to_player(banned_member, cfg)
+    assert parsed.is_experienced is True
+    assert parsed.is_captain_banned is True
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+    session = PugSession(team_size=2)
+    session.add_player(parsed)
+    for uid in (2, 3, 4):
+        session.add_player(Player(uid, f"P{uid}"))
+    for uid in (1, 2, 3, 4):
+        session.mark_ready(uid)
+    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
+
+    msg = MagicMock()
+    msg.edit = AsyncMock()
+    msg.delete = AsyncMock()
+    state = ChannelPugState(session=session, message=msg)
+    cog.channels[77] = state
+
+    # Clicking Volunteer as a Captain Banned player returns an ephemeral error
+    interaction = _make_fake_interaction(channel, banned_member)
+    await cog.handle_captain_volunteer(interaction, channel.id)
+    interaction.response.send_message.assert_awaited_once()
+    sent_msg = interaction.response.send_message.await_args.args[0]
+    assert "banned from captaining" in sent_msg
+    assert session.captain_volunteers == []
+
+    # Live role update: player 2 volunteers, then gets Captain Banned role -> removed from volunteers
+    session.volunteer_captain(2)
+    assert session.captain_volunteers == [2]
+    before = _member(2, "P2", [], guild)
+    after = _member(2, "P2", ["Captain Banned"], guild)
+    await cog.on_member_update(before, after)
+    assert session.players[2].is_captain_banned is True
+    assert session.captain_volunteers == []
+
     await cog.cog_unload()
