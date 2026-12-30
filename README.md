@@ -25,7 +25,7 @@ flowchart TD
         ReadyUp["Ready-Up (3m)<br/>Pings all 18 players"]
         ReadyCheck{"All 18 Ready?"}
         DropUnready["Drop Unready / Declined Player(s)"]
-        ModeVote["Mode Vote (30s)<br/>Restricted vs Unrestricted<br/>(Early end on majority; ties → Unrestricted)"]
+        ModeVote["Mode Selection<br/>Auto by Tadpoles (1–4 → Restricted; 0 or 5+ → Unrestricted)<br/>or optional 30s Mode Vote (mode_vote = true)"]
         CapVol["Captain Volunteer (60s)<br/>Non-Tadpoles volunteer; random fill if under 2<br/>(Lower tier gets BLU 1st pick)"]
         CapClass["Captain Class Pick (120s)<br/>Both captains pick any open class<br/>(Random auto-pick on timeout)"]
 
@@ -88,7 +88,7 @@ flowchart TD
   - **Live Role & Nickname Sync:** Changes to Discord roles (`Tadpole`, `Experienced`, `⛔<class>`) and nicknames sync live during queue and draft.
   - **Lobby VC Status & Live Discord Scheduled Events:** Displays the current queue count and PUG phase in the Lobby VC status subtitle (restoring it if Discord clears it when the VC empties) and automatically manages a live Discord Scheduled Event once the queue reaches `live_event_min_players` (default `6`).
 - **CS:GO-Style Ready-Up (3m):** Pings all 18 players with **Ready** / **Not Ready** buttons. Declining immediately drops that player and reopens the queue; timing out drops all unready players while keeping ready players queued.
-- **Mode Vote (30s):** Players vote **🔒 Restricted** vs **🔓 Unrestricted** right after Ready-Up. Ends early on strict majority or full vote; ties default to **Unrestricted**.
+- **Auto-Mode by Tadpole Count (or Optional Mode Vote):** By default (`mode_vote = false`), Ready-Up skips straight to Captain Volunteer and selects **🔒 Restricted** when `1–4` Tadpoles are in the PUG (configurable via `restricted_max_tadpoles`), or **🔓 Unrestricted** when there are `0` or `5+` Tadpoles. Set `mode_vote = true` in `settings.toml` (or `/pug start mode_vote:true`) to run a 30s **🔒 Restricted** vs **🔓 Unrestricted** vote instead (ties default to **Unrestricted**).
 - **Captain Volunteer (1m) + Random Fallback:** Up to 2 non-Tadpole volunteers (Tadpoles cannot volunteer and are only chosen if no non-Tadpoles remain). The lower-tier captain (`Tadpole < Neither < Experienced`) gets **BLU** (first pick); equal tiers are randomized.
 - **Snake / Alternating Draft with Cross-Team Overlap:**
   - **Configurable Order:** Defaults to **Snake** (`A B B A A B B A ...`) via `draft_order = "snake"` (or `"alternating"` for `A B A B ...`), displayed with a visual pick-order progress bar. In **Restricted** snake drafts with an odd number of Tadpoles, the team taking the extra Tadpole restarts the snake for the remaining players.
@@ -116,7 +116,7 @@ flowchart TD
 | Command | Access | Description |
 | --- | --- | --- |
 | `/pug setup` | Pug Hosts / Admin | Bind the current channel for self-starting PUGs and open a queue |
-| `/pug start [allow_tadpole_demo_sniper]` | Pug Hosts / Admin | Open a new queue if none is active (never overwrites a live match), or toggle the Tadpole Demo/Sniper override on an open queue |
+| `/pug start [allow_tadpole_demo_sniper] [mode_vote]` | Pug Hosts / Admin | Open a new queue if none is active (never overwrites a live match), or toggle the Tadpole Demo/Sniper or Mode Vote overrides on an open queue |
 | `/pug cancel [target]` | Pug Hosts / Admin | Cancel an active PUG (`target: Live Match` or `Next Queue` required when both are active; cancelling a live match skips history and unblocks the next queue) |
 | `/pug end` | Pug Hosts / Admin | End the live PUG, return VC players, save Medics, and promote/reopen the next queue |
 | `/pug end_server` | Pug Hosts / Admin | Release the active `au.serveme.tf` reservation (and end any live PUG) |

@@ -30,6 +30,8 @@ class_ban_prefix = "🚫"
 [pug]
 team_size = 3
 draft_order = "alternating"
+mode_vote = true
+restricted_max_tadpoles = 3
 maps = ["pl_upward_f12", "koth_product_final"]
 
 [timers]
@@ -66,6 +68,8 @@ class_emoji_mode = true
     assert cfg.class_ban_role_prefix == "🚫"
     assert cfg.team_size == 3
     assert cfg.draft_order == "alternating"
+    assert cfg.mode_vote is True
+    assert cfg.restricted_max_tadpoles == 3
     assert cfg.map_pool == ("pl_upward_f12", "koth_product_final")
     assert cfg.queue_expire_timeout == 3600
     assert cfg.queue_nudge_grace == 300
@@ -78,3 +82,7 @@ class_emoji_mode = true
     assert cfg.class_emoji_mode is True
     assert cfg.class_emoji_names["Demoman"] == "demo"
     assert cfg.class_emoji_names["Engineer"] == "engi"
+
+    default_cfg = BotConfig()
+    assert default_cfg.mode_vote is False
+    assert default_cfg.restricted_max_tadpoles == 4

@@ -31,6 +31,7 @@ def _make_players(
 
 
 def _advance_to_mode_vote(session: PugSession, players: list[Player]) -> None:
+    session.mode_vote_enabled = True
     for p in players:
         session.add_player(p)
     assert session.phase == PugPhase.READY_UP
@@ -1018,3 +1019,45 @@ def test_release_queue_hold_on_partial_queue_stays_in_queue() -> None:
     assert session.release_queue_hold() == PugPhase.QUEUE
     assert session.defer_ready_up is False
     assert len(session.players) == 1
+
+
+@pytest.mark.parametrize(
+    "tadpole_count,expected_mode",
+    [
+        (0, PugMode.UNRESTRICTED),
+        (1, PugMode.RESTRICTED),
+        (4, PugMode.RESTRICTED),
+        (5, PugMode.UNRESTRICTED),
+        (6, PugMode.UNRESTRICTED),
+    ],
+)
+def test_auto_mode_selection_skips_mode_vote_by_default(
+    tadpole_count: int, expected_mode: PugMode
+) -> None:
+    session = PugSession(team_size=4)
+    assert session.mode_vote_enabled is False
+    overrides = {uid: {"is_tadpole": True} for uid in range(1, tadpole_count + 1)}
+    players = _make_players(8, overrides=overrides)
+    for p in players:
+        session.add_player(p)
+    assert session.phase == PugPhase.READY_UP
+
+    for p in players:
+        session.mark_ready(p.user_id)
+
+    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert session.mode == expected_mode
+
+
+def test_auto_mode_respects_custom_restricted_max_tadpoles() -> None:
+    session = PugSession(team_size=3, restricted_max_tadpoles=2)
+    players = _make_players(
+        6, overrides={1: {"is_tadpole": True}, 2: {"is_tadpole": True}, 3: {"is_tadpole": True}}
+    )
+    for p in players:
+        session.add_player(p)
+    for p in players:
+        session.mark_ready(p.user_id)
+
+    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert session.mode == PugMode.UNRESTRICTED

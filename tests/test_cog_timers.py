@@ -1699,14 +1699,14 @@ async def test_ready_up_18_player_spam_storm_coalesces_edits_and_never_uses_webh
     assert outsider_errors == 1
     assert outsider_defers == 19
 
-    # 18th player clicks Ready -> transitions immediately to MODE_VOTE
+    # 18th player clicks Ready -> transitions immediately to CAPTAIN_VOLUNTEER (mode_vote default off)
     edits_before_18 = pug_msg.edit.await_count
     inter_18 = _make_fake_interaction(channel, _make_fake_member(18, "Player18"))
     await cog.handle_ready(inter_18, channel.id)
-    assert session.phase == PugPhase.MODE_VOTE
+    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
     assert pug_msg.edit.await_count == edits_before_18 + 1
 
-    # Late Ready clicks after phase moved to MODE_VOTE never trigger edits or followup webhook calls
+    # Late Ready clicks after phase moved to CAPTAIN_VOLUNTEER never trigger edits or followup webhook calls
     edits_after_mode = pug_msg.edit.await_count
     late_interactions = [
         _make_fake_interaction(channel, _make_fake_member(uid, f"Player{uid}"))
@@ -2260,4 +2260,90 @@ async def test_cancel_during_ready_up_keeps_next_queue_above_or_promotes_it(
     assert set(reset_q.session.players.keys()) == {20}
 
     cog._cancel_tasks(reset_q)
+    await cog.cog_unload()
+
+
+async def test_ready_up_auto_mode_and_draft_ui_mode_notes(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.bot.embeds import build_pug_embed
+    from tf2_pug_bot.pug.models import Player, PugMode, PugPhase
+
+    cfg = BotConfig(team_size=3, queue_expire_timeout=0, live_event_min_players=0)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 910
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 911
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+    channel.send = AsyncMock(
+        side_effect=lambda *a, **kw: MagicMock(
+            spec=discord.Message, edit=AsyncMock(), delete=AsyncMock()
+        )
+    )
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+
+    # 3 Tadpoles -> auto-selects Restricted and skips MODE_VOTE
+    state = await cog.open_new_queue(channel)
+    session = state.session
+    assert session.mode_vote_enabled is False
+    for uid in range(1, 7):
+        session.add_player(Player(uid, f"P{uid}", is_tadpole=(uid <= 3)))
+    assert session.phase == PugPhase.READY_UP
+    for uid in range(1, 6):
+        session.mark_ready(uid)
+    await cog.handle_ready(
+        _make_fake_interaction(channel, _make_fake_member(6, "P6")), channel.id
+    )
+    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert session.mode == PugMode.RESTRICTED
+    last_embed = state.message.edit.await_args.kwargs["embed"]
+    assert "Auto-mode: Restricted (3 Tadpoles)" in (last_embed.footer.text or "")
+    assert "Tadpoles drafted first" in (last_embed.description or "")
+    assert "bans active on Tadpoles' classes" in (last_embed.description or "")
+
+    # Draft embed shows mode-effect notes for both Restricted & Unrestricted
+    session.finalize_captains()
+    cap_embed = build_pug_embed(session)
+    assert "Tadpoles drafted first" in (cap_embed.description or "")
+    assert "Tadpoles can't play Demo/Sniper" in (cap_embed.description or "")
+
+    session.phase = PugPhase.DRAFT_PLAYER_PICK
+    draft_res_embed = build_pug_embed(session)
+    assert "Tadpoles drafted first" in (draft_res_embed.description or "")
+    assert "bans active on Tadpoles' classes" in (draft_res_embed.description or "")
+
+    session.mode = PugMode.UNRESTRICTED
+    draft_unres_embed = build_pug_embed(session)
+    assert "Open draft" in (draft_unres_embed.description or "")
+    assert "No ⛔ class bans" in (draft_unres_embed.description or "")
+
+    session.allow_tadpole_demo_sniper = True
+    draft_override_embed = build_pug_embed(session)
+    assert "Demo/Sniper override on" in (draft_override_embed.description or "")
+
+    # Per-PUG override: mode_vote_enabled=True enters MODE_VOTE after ready-up
+    cog._cancel_tasks(state)
+    state_vote = await cog.open_new_queue(channel, mode_vote_enabled=True)
+    for uid in range(1, 7):
+        state_vote.session.add_player(Player(uid, f"P{uid}", is_tadpole=(uid == 1)))
+    for uid in range(1, 6):
+        state_vote.session.mark_ready(uid)
+    await cog.handle_ready(
+        _make_fake_interaction(channel, _make_fake_member(6, "P6")), channel.id
+    )
+    assert state_vote.session.phase == PugPhase.MODE_VOTE
+
+    cog._cancel_tasks(state_vote)
     await cog.cog_unload()

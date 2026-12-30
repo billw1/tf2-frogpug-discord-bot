@@ -128,6 +128,8 @@ class BotConfig:
 
     team_size: int = 9
     draft_order: str = "snake"
+    mode_vote: bool = False
+    restricted_max_tadpoles: int = 4
     queue_expire_timeout: int = 5400
     queue_nudge_grace: int = 600
     ready_up_timeout: int = 180
@@ -301,6 +303,16 @@ class BotConfig:
             draft_order=_pick_str(
                 toml_data, "pug", "draft_order", "DRAFT_ORDER", "snake"
             ).lower(),
+            mode_vote=_pick_bool(
+                toml_data, "pug", "mode_vote", "MODE_VOTE", False
+            ),
+            restricted_max_tadpoles=_pick_int(
+                toml_data,
+                "pug",
+                "restricted_max_tadpoles",
+                "RESTRICTED_MAX_TADPOLES",
+                4,
+            ),
             queue_expire_timeout=_pick_int(
                 toml_data, "timers", "queue_expire", "QUEUE_EXPIRE_TIMEOUT", 5400
             ),

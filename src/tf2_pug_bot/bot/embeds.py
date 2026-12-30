@@ -230,6 +230,20 @@ def _mode_badge(mode: PugMode) -> str:
     return "🔒 Restricted" if mode == PugMode.RESTRICTED else "🔓 Unrestricted"
 
 
+def _mode_draft_note(session: PugSession) -> str:
+    """Return a concise note explaining how the active mode affects the draft."""
+    demo_sniper = (
+        "Tadpole Demo/Sniper override on"
+        if session.allow_tadpole_demo_sniper
+        else "Tadpoles can't play Demo/Sniper"
+    )
+    if session.mode == PugMode.RESTRICTED:
+        return (
+            f"🐸 Tadpoles drafted first · ⛔ bans active on Tadpoles' classes · {demo_sniper}"
+        )
+    return f"Open draft · No ⛔ class bans · {demo_sniper}"
+
+
 def format_map_vote_odds_bar(probability: float, width: int = 10) -> str:
     """Render a compact Unicode bar representing a map's weighted draw odds."""
     clamped = max(0.0, min(1.0, probability))
@@ -348,10 +362,12 @@ def build_pug_embed(
         )
 
     elif session.phase == PugPhase.CAPTAIN_VOLUNTEER:
-        desc = f"Random fill if under 2\n{timer}" if timer else "Random fill if under 2"
+        desc_lines = [f"-# {_mode_draft_note(session)}", "Random fill if under 2"]
+        if timer:
+            desc_lines.append(timer)
         embed = discord.Embed(
             title=f"Captains ({len(session.captain_volunteers)}/2) — {_mode_badge(session.mode)}",
-            description=desc,
+            description="\n".join(desc_lines),
             color=discord.Color.orange(),
         )
         vols = (
@@ -365,15 +381,18 @@ def build_pug_embed(
         embed.add_field(name="Volunteers", value=vols, inline=False)
 
     elif session.phase == PugPhase.CAPTAIN_CLASS_PICK:
-        desc = (
-            f"👑 **BLU:** {_mention_or_name(session.blu.captain_id, session)} • "
-            f"**RED:** {_mention_or_name(session.red.captain_id, session)}"
-        )
+        desc_lines = [
+            f"-# {_mode_draft_note(session)}",
+            (
+                f"👑 **BLU:** {_mention_or_name(session.blu.captain_id, session)} • "
+                f"**RED:** {_mention_or_name(session.red.captain_id, session)}"
+            ),
+        ]
         if timer:
-            desc += f"\n{timer}"
+            desc_lines.append(timer)
         embed = discord.Embed(
             title=f"Captain Class Pick — {_mode_badge(session.mode)}",
-            description=desc,
+            description="\n".join(desc_lines),
             color=discord.Color.blue(),
         )
         embed.add_field(
@@ -390,7 +409,7 @@ def build_pug_embed(
     elif session.phase in (PugPhase.DRAFT_PLAYER_PICK, PugPhase.DRAFT_CLASS_PICK):
         team = session.active_team
         pick_counter, order_strip = format_draft_order_bar(session)
-        desc_lines: list[str] = []
+        desc_lines: list[str] = [f"-# {_mode_draft_note(session)}"]
         if session.can_draft_next_player():
             tier_label, eligible = session.eligible_draft_players()
             if tier_label:

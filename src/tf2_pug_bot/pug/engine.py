@@ -36,6 +36,8 @@ class PugSession:
     recent_maps: tuple[str, ...] = ()
     map_vote_recency_weights: tuple[float, ...] = DEFAULT_MAP_VOTE_RECENCY_WEIGHTS
     allow_tadpole_demo_sniper: bool = False
+    mode_vote_enabled: bool = False
+    restricted_max_tadpoles: int = 4
     defer_ready_up: bool = False
 
     phase: PugPhase = PugPhase.QUEUE
@@ -144,12 +146,26 @@ class PugSession:
             raise PugError("You are not in the queue.")
         del self.players[user_id]
 
+    def tadpole_count(self) -> int:
+        """Return the number of Tadpoles currently in the PUG."""
+        return sum(1 for p in self.players.values() if p.is_tadpole)
+
+    def resolve_auto_mode(self) -> PugMode:
+        """Choose mode from Tadpole count when mode voting is disabled.
+
+        1..restricted_max_tadpoles Tadpoles -> RESTRICTED; 0 or more -> UNRESTRICTED.
+        """
+        count = self.tadpole_count()
+        if 1 <= count <= self.restricted_max_tadpoles:
+            return PugMode.RESTRICTED
+        return PugMode.UNRESTRICTED
+
     # ------------------------------------------------------------------
     # Phase 2: CS:GO-Style Ready-Up
     # ------------------------------------------------------------------
 
     def mark_ready(self, user_id: int) -> PugPhase:
-        """Mark a queued player ready; transitions to MODE_VOTE when all are ready."""
+        """Mark a queued player ready; advances to MODE_VOTE or CAPTAIN_VOLUNTEER when all are ready."""
         if self.phase != PugPhase.READY_UP:
             raise PugError("Ready-up is not active.")
         if user_id not in self.players:
@@ -157,8 +173,13 @@ class PugSession:
 
         self.ready_ids.add(user_id)
         if len(self.ready_ids) == self.max_players:
-            self.phase = PugPhase.MODE_VOTE
             self.mode_votes.clear()
+            if self.mode_vote_enabled:
+                self.phase = PugPhase.MODE_VOTE
+            else:
+                self.mode = self.resolve_auto_mode()
+                self.captain_volunteers.clear()
+                self.phase = PugPhase.CAPTAIN_VOLUNTEER
         return self.phase
 
     def decline_ready(self, user_id: int) -> Player:

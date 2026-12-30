@@ -746,11 +746,18 @@ class PugCog(commands.Cog):
             except discord.HTTPException as exc:
                 logger.warning("Failed to send ping message: %s", exc)
 
+    @staticmethod
+    def _format_auto_mode_note(session: PugSession) -> str:
+        tads = session.tadpole_count()
+        noun = "Tadpole" if tads == 1 else "Tadpoles"
+        return f"Auto-mode: {session.mode.value.title()} ({tads} {noun})"
+
     async def open_new_queue(
         self,
         channel: discord.TextChannel,
         *,
         allow_tadpole_demo_sniper: bool = False,
+        mode_vote_enabled: bool | None = None,
         defer_ready_up: bool = False,
         status_note: str | None = None,
         reuse_message: discord.Message | None = None,
@@ -773,6 +780,11 @@ class PugCog(commands.Cog):
             if isinstance(raw_recent_maps, (list, tuple))
             else ()
         )
+        effective_mode_vote = (
+            self.config.mode_vote
+            if mode_vote_enabled is None
+            else mode_vote_enabled
+        )
         session = PugSession(
             team_size=self.config.team_size,
             draft_order=draft_order,
@@ -781,6 +793,8 @@ class PugCog(commands.Cog):
             recent_maps=recent_maps,
             map_vote_recency_weights=self.config.map_vote_recency_weights,
             allow_tadpole_demo_sniper=allow_tadpole_demo_sniper,
+            mode_vote_enabled=effective_mode_vote,
+            restricted_max_tadpoles=self.config.restricted_max_tadpoles,
             defer_ready_up=defer_ready_up,
         )
         state = ChannelPugState(session=session)
@@ -2377,7 +2391,15 @@ class PugCog(commands.Cog):
                     or session.pending_class_picks != prev_pending
                     or session.draft_picks_made != prev_picks
                 ):
-                    plan = self._prepare_phase_locked(channel, state)
+                    auto_note = (
+                        self._format_auto_mode_note(session)
+                        if prev_phase == PugPhase.READY_UP
+                        and session.phase == PugPhase.CAPTAIN_VOLUNTEER
+                        else None
+                    )
+                    plan = self._prepare_phase_locked(
+                        channel, state, status_note=auto_note
+                    )
 
             if plan is not None:
                 await self._apply_phase_io(channel, state, plan)
@@ -2883,12 +2905,26 @@ class PugCog(commands.Cog):
             else:
                 try:
                     prev_phase = state.session.phase
+                    if (
+                        prev_phase == PugPhase.READY_UP
+                        and not state.session.mode_vote_enabled
+                        and len(state.session.ready_ids) + 1
+                        >= state.session.max_players
+                    ):
+                        self._refresh_session_roles(channel.guild, state.session)
                     new_phase = state.session.mark_ready(interaction.user.id)
                 except PugError as exc:
                     error_msg = str(exc)
                 else:
                     if new_phase != prev_phase:
-                        phase_plan = self._prepare_phase_locked(channel, state)
+                        auto_note = (
+                            self._format_auto_mode_note(state.session)
+                            if new_phase == PugPhase.CAPTAIN_VOLUNTEER
+                            else None
+                        )
+                        phase_plan = self._prepare_phase_locked(
+                            channel, state, status_note=auto_note
+                        )
 
         if noop:
             await self._ack_silent(interaction)
@@ -3383,12 +3419,14 @@ class PugCog(commands.Cog):
 
     @pug_group.command(name="start", description="Open a new Highlander PUG queue")
     @app_commands.describe(
-        allow_tadpole_demo_sniper="Host override: allow Tadpoles to pick Demoman/Sniper this PUG"
+        allow_tadpole_demo_sniper="Host override: allow Tadpoles to pick Demoman/Sniper this PUG",
+        mode_vote="Host override: enable or disable the Restricted/Unrestricted mode vote this PUG",
     )
     async def cmd_start(
         self,
         interaction: discord.Interaction,
         allow_tadpole_demo_sniper: bool = False,
+        mode_vote: bool | None = None,
     ) -> None:
         if not isinstance(interaction.channel, discord.TextChannel) or not isinstance(
             interaction.user, discord.Member
@@ -3405,25 +3443,38 @@ class PugCog(commands.Cog):
             return
         existing = self.channels.get(interaction.channel.id)
         if existing is not None and existing.session.phase != PugPhase.CANCELLED:
-            if (
-                existing.session.phase == PugPhase.QUEUE
-                and allow_tadpole_demo_sniper
-                != existing.session.allow_tadpole_demo_sniper
-            ):
+            if existing.session.phase == PugPhase.QUEUE:
+                notes: list[str] = []
                 async with existing.lock:
-                    existing.session.allow_tadpole_demo_sniper = (
+                    if (
                         allow_tadpole_demo_sniper
+                        != existing.session.allow_tadpole_demo_sniper
+                    ):
+                        existing.session.allow_tadpole_demo_sniper = (
+                            allow_tadpole_demo_sniper
+                        )
+                        notes.append(
+                            "Tadpole Demo/Sniper override enabled."
+                            if allow_tadpole_demo_sniper
+                            else "Tadpole Demo/Sniper override disabled."
+                        )
+                    if (
+                        mode_vote is not None
+                        and mode_vote != existing.session.mode_vote_enabled
+                    ):
+                        existing.session.mode_vote_enabled = mode_vote
+                        notes.append(
+                            "Mode vote enabled."
+                            if mode_vote
+                            else "Mode vote disabled (auto-mode by Tadpole count)."
+                        )
+                if notes:
+                    note = " ".join(notes)
+                    await interaction.response.send_message(f"✅ {note}", ephemeral=True)
+                    await self._trigger_coalesced_refresh(
+                        interaction.channel, existing, status_note=note, urgent=True
                     )
-                    note = (
-                        "Tadpole Demo/Sniper override enabled."
-                        if allow_tadpole_demo_sniper
-                        else "Tadpole Demo/Sniper override disabled."
-                    )
-                await interaction.response.send_message(f"✅ {note}", ephemeral=True)
-                await self._trigger_coalesced_refresh(
-                    interaction.channel, existing, status_note=note, urgent=True
-                )
-                return
+                    return
             await interaction.response.send_message(
                 "A PUG is already active in this channel.", ephemeral=True
             )
@@ -3436,6 +3487,7 @@ class PugCog(commands.Cog):
         await self.open_new_queue(
             interaction.channel,
             allow_tadpole_demo_sniper=allow_tadpole_demo_sniper,
+            mode_vote_enabled=mode_vote,
             defer_ready_up=(interaction.channel.id in self.live_matches),
         )
 

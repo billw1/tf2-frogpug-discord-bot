@@ -23,6 +23,10 @@ class_ban_prefix = "⛔"
 team_size = 9
 # "snake" (A B B A A B B A ...) or "alternating" (A B A B ...)
 draft_order = "snake"
+# true = run a Restricted vs Unrestricted mode vote after Ready-Up.
+# false (default) = skip the vote and auto-select Restricted when 1..restricted_max_tadpoles Tadpoles are in the PUG (0 or more -> Unrestricted).
+mode_vote = false
+restricted_max_tadpoles = 4
 # Soft recency decay multipliers for recently played maps (most recent first).
 # Default [0.5, 0.75] = last map 0.50x, 2 games ago 0.75x, older/unplayed 1.00x.
 map_vote_recency_weights = [0.5, 0.75]
