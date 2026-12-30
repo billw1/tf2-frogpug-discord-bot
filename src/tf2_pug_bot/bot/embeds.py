@@ -270,6 +270,7 @@ def build_pug_embed(
     dm_connect: bool = False,
     class_emojis: Mapping[TF2Class, str] | None = None,
     map_grid_attachment: str | None = None,
+    active_is_live: bool = True,
 ) -> discord.Embed:
     """Build the live status embed for the current PUG phase."""
     timer = format_timer_bar(deadline_ts, total_seconds)
@@ -282,11 +283,17 @@ def build_pug_embed(
             )
             description = (
                 "⏳ Queue full! Ready-Up will start automatically when the live match finishes."
+                if active_is_live
+                else "⏳ Queue full! Ready-Up will start automatically when the current PUG finishes."
             )
             color = discord.Color.gold()
         elif session.defer_ready_up:
             title = f"Next Highlander PUG ({len(session.players)}/{session.max_players})"
-            description = "Live match in progress — add up for the next PUG."
+            description = (
+                "Live match in progress — add up for the next PUG."
+                if active_is_live
+                else "PUG in progress — add up for the next PUG."
+            )
             color = discord.Color.blurple()
         else:
             title = f"Highlander PUG ({len(session.players)}/{session.max_players})"
