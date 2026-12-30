@@ -16,6 +16,7 @@ from tf2_pug_bot.serveme.rcon import (
     SourceRconClient,
     encode_packet,
     parse_status_human_count,
+    parse_sv_logsecret,
     read_packet,
 )
 
@@ -29,6 +30,17 @@ def test_parse_status_human_count() -> None:
     assert parse_status_human_count(sample) == 18
     assert parse_status_human_count("players : 0 humans, 0 bots (24 max)") == 0
     assert parse_status_human_count("no status here") is None
+
+
+def test_parse_sv_logsecret() -> None:
+    sample = (
+        '"sv_logsecret" = "128183152566348709052251222775306890086" ( def. "0" )\n'
+        " - If set then include this secret when doing UDP logging\n"
+    )
+    assert parse_sv_logsecret(sample) == "128183152566348709052251222775306890086"
+    assert parse_sv_logsecret('"sv_logsecret" = "0" ( def. "0" )') is None
+    assert parse_sv_logsecret('"sv_logsecret" = "" ( def. "0" )') is None
+    assert parse_sv_logsecret("unrelated output") is None
 
 
 async def _start_mock_rcon_server(
@@ -58,6 +70,8 @@ async def _start_mock_rcon_server(
                 received_commands.append(cmd_body)
                 if cmd_body == "status":
                     reply = "players : 16 humans, 1 bots (24 max)\n"
+                elif cmd_body == "sv_logsecret":
+                    reply = '"sv_logsecret" = "9876543210" ( def. "0" )\n'
                 else:
                     reply = f"OK: {cmd_body}"
                 writer.write(encode_packet(cmd_id, SERVERDATA_RESPONSE_VALUE, reply))
@@ -131,6 +145,18 @@ async def test_rcon_configure_for_map_and_status() -> None:
             "mp_tournament 1",
             "mp_tournament_readymode 0",
             "mp_tournament_restart",
+        ]
+
+        received.clear()
+        secret = await client.get_logsecret(info)
+        assert secret == "9876543210"
+        await client.add_logaddress(info, "159.13.35.11", 27500)
+        await client.remove_logaddress(info, "159.13.35.11", 27500)
+        assert received == [
+            "sv_logsecret",
+            "log on",
+            "logaddress_add 159.13.35.11:27500",
+            "logaddress_del 159.13.35.11:27500",
         ]
     finally:
         server.close()

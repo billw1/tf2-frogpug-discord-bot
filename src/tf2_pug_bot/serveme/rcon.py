@@ -14,6 +14,7 @@ SERVERDATA_EXECCOMMAND = 2
 SERVERDATA_RESPONSE_VALUE = 0
 
 _STATUS_HUMANS_RE = re.compile(r"players\s*:\s*(\d+)\s+humans", re.IGNORECASE)
+_SV_LOGSECRET_RE = re.compile(r'"sv_logsecret"\s*=\s*"([^"]*)"', re.IGNORECASE)
 
 
 class RconError(RuntimeError):
@@ -30,6 +31,17 @@ def parse_status_human_count(status_output: str) -> int | None:
     if not match:
         return None
     return int(match.group(1))
+
+
+def parse_sv_logsecret(cvar_output: str) -> str | None:
+    """Extract the active `sv_logsecret` token from RCON output, or None if unset/0."""
+    match = _SV_LOGSECRET_RE.search(cvar_output)
+    if not match:
+        return None
+    secret = match.group(1).strip()
+    if not secret or secret == "0":
+        return None
+    return secret
 
 
 def encode_packet(request_id: int, packet_type: int, body: str) -> bytes:
@@ -210,3 +222,52 @@ class SourceRconClient:
         if not outputs:
             return None
         return parse_status_human_count(outputs[0])
+
+    async def get_logsecret(
+        self, server: ServerInfo, *, timeout: float = 10.0
+    ) -> str | None:
+        """Query `sv_logsecret` over RCON and return the active secret token, if any."""
+        outputs = await self.execute(
+            server.host,
+            server.port,
+            server.rcon,
+            ["sv_logsecret"],
+            timeout=timeout,
+        )
+        if not outputs:
+            return None
+        return parse_sv_logsecret(outputs[0])
+
+    async def add_logaddress(
+        self,
+        server: ServerInfo,
+        host: str,
+        port: int,
+        *,
+        timeout: float = 10.0,
+    ) -> list[str]:
+        """Enable server logging and register a UDP `logaddress_add` destination."""
+        return await self.execute(
+            server.host,
+            server.port,
+            server.rcon,
+            ["log on", f"logaddress_add {host}:{port}"],
+            timeout=timeout,
+        )
+
+    async def remove_logaddress(
+        self,
+        server: ServerInfo,
+        host: str,
+        port: int,
+        *,
+        timeout: float = 5.0,
+    ) -> list[str]:
+        """Unregister a UDP `logaddress_del` destination."""
+        return await self.execute(
+            server.host,
+            server.port,
+            server.rcon,
+            [f"logaddress_del {host}:{port}"],
+            timeout=timeout,
+        )

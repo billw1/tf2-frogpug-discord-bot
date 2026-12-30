@@ -54,6 +54,11 @@ from tf2_pug_bot.serveme.client import (
     ServemeClient,
     remaining_minutes,
 )
+from tf2_pug_bot.serveme.log_listener import (
+    SrcdsLogListener,
+    classify_match_start_event,
+    is_diagnostic_log_event,
+)
 from tf2_pug_bot.serveme.logstf import LogsTfClient
 from tf2_pug_bot.serveme.rcon import RconError, SourceRconClient
 
@@ -232,6 +237,7 @@ class PugCog(commands.Cog):
         rcon: SourceRconClient,
         history: PugHistoryStore,
         logstf: LogsTfClient | None = None,
+        log_listener: SrcdsLogListener | None = None,
     ) -> None:
         self.bot = bot
         self.config = config
@@ -239,6 +245,17 @@ class PugCog(commands.Cog):
         self.rcon = rcon
         self.history = history
         self.logstf = logstf or LogsTfClient()
+        if log_listener is not None:
+            self.log_listener: SrcdsLogListener | None = log_listener
+        elif (
+            config.rcon_log_host
+            and config.rcon_log_port > 0
+            and config.vc_move_mode in {"log_only", "match_start"}
+        ):
+            self.log_listener = SrcdsLogListener(port=config.rcon_log_port)
+        else:
+            self.log_listener = None
+        self._live_monitor_initial_delay: float = 15.0
         self.map_thumbnails = MapThumbnailStore(
             thumbnails_dir=config.map_thumbnails_dir,
             cache_dir=config.map_thumbnail_cache_dir,
@@ -521,6 +538,8 @@ class PugCog(commands.Cog):
             if isinstance(vc, discord.VoiceChannel):
                 await set_lobby_vc_status(vc.guild, self.config, None)
         await self.live_events.end_all()
+        if self.log_listener is not None:
+            self.log_listener.close()
         await self.serveme.close()
         await self.logstf.close()
 
@@ -2290,10 +2309,19 @@ class PugCog(commands.Cog):
             )
             await self._set_ping(channel, state, live_ping)
 
-        # 3. Move players in Lobby VC -> BLU / RED VCs
-        moved = await move_teams_to_vc(channel.guild, state.session, self.config)
-        if moved:
-            logger.info("Moved %d players into BLU/RED VCs", moved)
+        # 3. Move players in Lobby VC -> BLU / RED VCs (or defer until SRCDS match start)
+        if (
+            self.config.vc_move_mode == "match_start"
+            and self._uses_rcon_log_stream()
+        ):
+            logger.info(
+                "Deferring BLU/RED VC move until SRCDS match start (map=%s)",
+                winning_map,
+            )
+        else:
+            moved = await move_teams_to_vc(channel.guild, state.session, self.config)
+            if moved:
+                logger.info("Moved %d players into BLU/RED VCs", moved)
 
         # 4. Optionally DM connect string to all participants
         if self.config.dm_connect:
@@ -2497,6 +2525,16 @@ class PugCog(commands.Cog):
         except Exception:
             logger.exception("Simulation driver error in channel %s", channel.id)
 
+    def _uses_rcon_log_stream(self) -> bool:
+        """Return True if SRCDS UDP log streaming is enabled and configured."""
+        return (
+            not self.config.mock_serveme
+            and self.log_listener is not None
+            and bool(self.config.rcon_log_host)
+            and self.config.rcon_log_port > 0
+            and self.config.vc_move_mode in {"log_only", "match_start"}
+        )
+
     async def _monitor_live_match(
         self,
         channel: discord.TextChannel,
@@ -2507,7 +2545,52 @@ class PugCog(commands.Cog):
         winning_map: str,
         config_keyword: str | None = None,
     ) -> None:
-        """Detect match completion via logs.tf (primary), serveme.tf, and RCON status."""
+        """Detect match start (UDP logs) and match completion via logs.tf, serveme.tf, and RCON."""
+        log_stream_attached = False
+        log_stream_failed = False
+        match_start_detected = False
+        vc_moved_on_start = False
+        attached_at = 0.0
+
+        async def _on_srcds_log(message: str) -> None:
+            nonlocal match_start_detected, vc_moved_on_start
+            if state.session.phase != PugPhase.LIVE:
+                return
+            elapsed = max(0.0, time.monotonic() - attached_at)
+            if is_diagnostic_log_event(message):
+                logger.info(
+                    "SRCDS log [%s | +%.1fs]: %s",
+                    server.server_name,
+                    elapsed,
+                    message,
+                )
+            trigger = classify_match_start_event(message)
+            if trigger is None or match_start_detected:
+                return
+            match_start_detected = True
+            if self.config.vc_move_mode == "log_only":
+                logger.info(
+                    "[log_only] Match start detected on %s via %r (+%.1fs); would move teams to VC now.",
+                    server.server_name,
+                    trigger,
+                    elapsed,
+                )
+            elif self.config.vc_move_mode == "match_start" and not vc_moved_on_start:
+                vc_moved_on_start = True
+                logger.info(
+                    "Match start detected on %s via %r (+%.1fs); moving teams to VC.",
+                    server.server_name,
+                    trigger,
+                    elapsed,
+                )
+                moved = await move_teams_to_vc(
+                    channel.guild, state.session, self.config
+                )
+                if moved:
+                    logger.info(
+                        "Moved %d players into BLU/RED VCs on match start", moved
+                    )
+
         try:
             started_at = int(time.time())
             tag_applied = False
@@ -2520,7 +2603,8 @@ class PugCog(commands.Cog):
             extend_warned_ends_at: datetime | None = None
 
             # Give the server ~15s to finish booting or completing changelevel
-            await asyncio.sleep(15)
+            if self._live_monitor_initial_delay > 0:
+                await asyncio.sleep(self._live_monitor_initial_delay)
 
             while state.session.phase == PugPhase.LIVE:
                 # Populate finalized Valve SDR IP/port once the server finishes booting
@@ -2548,6 +2632,68 @@ class PugCog(commands.Cog):
                     except RconError as exc:
                         logger.debug(
                             "Waiting for RCON to set logstf_title on %s: %s",
+                            server.server_name,
+                            exc,
+                        )
+
+                # Attach SRCDS UDP log listener once tournament setup has been applied
+                if (
+                    tag_applied
+                    and self._uses_rcon_log_stream()
+                    and not log_stream_attached
+                    and not log_stream_failed
+                    and self.log_listener is not None
+                ):
+                    try:
+                        await self.log_listener.start()
+                        secret = await self.rcon.get_logsecret(server)
+                        attached_at = time.monotonic()
+                        await self.log_listener.register(
+                            channel.id,
+                            server.host,
+                            server.port,
+                            secret=secret,
+                            on_message=_on_srcds_log,
+                        )
+                        await self.rcon.add_logaddress(
+                            server,
+                            self.config.rcon_log_host,
+                            self.config.rcon_log_port,
+                        )
+                        log_stream_attached = True
+                        logger.info(
+                            "Attached SRCDS UDP log listener on %s -> %s:%d (secret=%s, mode=%s)",
+                            server.server_name,
+                            self.config.rcon_log_host,
+                            self.config.rcon_log_port,
+                            bool(secret),
+                            self.config.vc_move_mode,
+                        )
+                    except OSError as exc:
+                        log_stream_failed = True
+                        self.log_listener.unregister(channel.id)
+                        logger.warning(
+                            "Failed to bind SRCDS UDP log listener on port %d: %s",
+                            self.config.rcon_log_port,
+                            exc,
+                        )
+                        if (
+                            self.config.vc_move_mode == "match_start"
+                            and not vc_moved_on_start
+                        ):
+                            vc_moved_on_start = True
+                            moved = await move_teams_to_vc(
+                                channel.guild, state.session, self.config
+                            )
+                            if moved:
+                                logger.info(
+                                    "Fallback: moved %d players into BLU/RED VCs",
+                                    moved,
+                                )
+                    except RconError as exc:
+                        self.log_listener.unregister(channel.id)
+                        logger.warning(
+                            "Failed to attach logaddress_add on %s: %s",
                             server.server_name,
                             exc,
                         )
@@ -2654,6 +2800,22 @@ class PugCog(commands.Cog):
             return
         except Exception:
             logger.exception("Live match monitor crashed in channel %s", channel.id)
+        finally:
+            if self.log_listener is not None:
+                self.log_listener.unregister(channel.id)
+            if log_stream_attached:
+                try:
+                    await self.rcon.remove_logaddress(
+                        server,
+                        self.config.rcon_log_host,
+                        self.config.rcon_log_port,
+                    )
+                except (RconError, asyncio.CancelledError, Exception) as exc:
+                    logger.debug(
+                        "Could not remove logaddress on %s during monitor cleanup: %s",
+                        server.server_name,
+                        exc,
+                    )
 
     async def _release_or_open_next_queue(
         self,

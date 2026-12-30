@@ -34,6 +34,9 @@ DEFAULT_CLASS_EMOJI_NAMES: dict[str, str] = {
 }
 
 DEFAULT_MAP_VOTE_RECENCY_WEIGHTS: tuple[float, ...] = (0.5, 0.75)
+VALID_VC_MOVE_MODES: frozenset[str] = frozenset(
+    {"immediate", "log_only", "match_start"}
+)
 
 
 def _optional_int_env(name: str) -> int | None:
@@ -145,6 +148,9 @@ class BotConfig:
     match_start_grace_seconds: int = 300
     match_end_min_players: int = 2
     match_end_consecutive_checks: int = 2
+    rcon_log_host: str = ""
+    rcon_log_port: int = 0
+    vc_move_mode: str = "immediate"
 
     dev_mode: bool = False
     mock_serveme: bool = False
@@ -238,6 +244,13 @@ class BotConfig:
             for k, v in raw_thumbs_section.items()
             if str(k).strip() and str(v).strip()
         }
+
+        raw_vc_move_mode = _pick_str(
+            toml_data, "match_monitor", "vc_move_mode", "VC_MOVE_MODE", "immediate"
+        ).lower()
+        vc_move_mode = (
+            raw_vc_move_mode if raw_vc_move_mode in VALID_VC_MOVE_MODES else "immediate"
+        )
 
         return cls(
             discord_token=os.getenv("DISCORD_TOKEN", "").strip(),
@@ -373,6 +386,16 @@ class BotConfig:
                 "MATCH_END_CONSECUTIVE_CHECKS",
                 2,
             ),
+            rcon_log_host=_pick_str(
+                toml_data, "match_monitor", "rcon_log_host", "RCON_LOG_HOST", ""
+            ),
+            rcon_log_port=max(
+                0,
+                _pick_int(
+                    toml_data, "match_monitor", "rcon_log_port", "RCON_LOG_PORT", 0
+                ),
+            ),
+            vc_move_mode=vc_move_mode,
             dev_mode=_pick_bool(toml_data, "dev", "dev_mode", "DEV_MODE", False),
             mock_serveme=_pick_bool(
                 toml_data, "dev", "mock_serveme", "MOCK_SERVEME", False

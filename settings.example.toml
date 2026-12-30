@@ -76,6 +76,13 @@ poll_interval = 30
 start_grace_seconds = 300
 end_min_players = 2
 end_consecutive_checks = 2
+# Public IP/host and UDP port for SRCDS `logaddress_add` match-start detection (0 = disabled)
+rcon_log_host = ""
+rcon_log_port = 0
+# "immediate" = move players to team VCs right after server booking
+# "log_only" = keep moving immediately, and log SRCDS match-start events for verification
+# "match_start" = wait for SRCDS match-start event (after F4 ready-up) before moving to team VCs
+vc_move_mode = "immediate"
 
 [dev]
 # dev_mode = true enables /pug sim_fill for solo testing

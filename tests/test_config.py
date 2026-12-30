@@ -46,6 +46,11 @@ tournament_readymode = 1
 reuse_server = false
 auto_extend_server = false
 
+[match_monitor]
+rcon_log_host = "159.13.35.11"
+rcon_log_port = 27500
+vc_move_mode = "log_only"
+
 [dev]
 dev_mode = true
 mock_serveme = true
@@ -81,6 +86,9 @@ class_emoji_mode = true
     assert cfg.tournament_readymode == 1
     assert cfg.reuse_server is False
     assert cfg.auto_extend_server is False
+    assert cfg.rcon_log_host == "159.13.35.11"
+    assert cfg.rcon_log_port == 27500
+    assert cfg.vc_move_mode == "log_only"
     assert cfg.dev_mode is True
     assert cfg.mock_serveme is True
     assert cfg.class_emoji_mode is True
@@ -92,3 +100,13 @@ class_emoji_mode = true
     assert default_cfg.mode_vote is False
     assert default_cfg.restricted_max_tadpoles == 4
     assert default_cfg.auto_extend_server is True
+    assert default_cfg.rcon_log_host == ""
+    assert default_cfg.rcon_log_port == 0
+    assert default_cfg.vc_move_mode == "immediate"
+
+    invalid_mode_file = tmp_path / "invalid_mode.toml"
+    invalid_mode_file.write_text(
+        '[match_monitor]\nvc_move_mode = "bogus"\n', encoding="utf-8"
+    )
+    invalid_cfg = BotConfig.load(env_path=env_file, settings_path=invalid_mode_file)
+    assert invalid_cfg.vc_move_mode == "immediate"
