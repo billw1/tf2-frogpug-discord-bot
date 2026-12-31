@@ -3187,7 +3187,7 @@ class PugCog(commands.Cog):
 
     @pug_group.command(
         name="plan",
-        description="Open an interactive setup wizard to post a PUG RSVP interest poll",
+        description="Post a PUG time poll to check player availability",
     )
     async def cmd_plan(self, interaction: discord.Interaction) -> None:
         await self.planner.open_setup_wizard(interaction)

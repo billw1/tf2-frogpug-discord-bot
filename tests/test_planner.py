@@ -96,16 +96,15 @@ def test_rsvp_toggles_stay_open_after_announcement_until_slot_passes() -> None:
     assert plan.toggle_any_time(101, now=5_000) is False
     assert all(101 not in s.rsvp_ids for s in plan.slots)
 
-    # Can't Play clears open slots; clicking a slot removes from declined
+    # Clear removes open slot RSVPs without recording a declined list
     plan.toggle_rsvp(102, s1, now=5_000)
     plan.toggle_rsvp(102, s2, now=5_000)
-    assert plan.toggle_declined(102, now=5_000) is True
-    assert 102 in plan.declined_ids
+    assert plan.clear_rsvps(102, now=5_000) is True
     assert 102 not in plan.get_slot(s1).rsvp_ids
     assert 102 not in plan.get_slot(s2).rsvp_ids
+    assert plan.clear_rsvps(102, now=5_000) is False
 
     assert plan.toggle_rsvp(102, s2, now=5_000) is True
-    assert 102 not in plan.declined_ids
 
     # Announcing s2 does NOT lock RSVPs on s2 or s3
     plan.set_announced_slot(s2, reason="host", now=5_000)

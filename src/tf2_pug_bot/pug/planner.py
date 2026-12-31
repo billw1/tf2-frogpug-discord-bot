@@ -357,19 +357,22 @@ class PugPlan:
             self.declined_ids.remove(user_id)
         return True
 
-    def toggle_declined(self, user_id: int, now: float | None = None) -> bool:
-        """Toggle 'Can't Play'. Marking declined clears RSVPs on all open slots."""
+    def clear_rsvps(self, user_id: int, now: float | None = None) -> bool:
+        """Remove `user_id` from all open time slots. Returns True if any RSVP was cleared."""
         if self.closed:
             raise PlanError("This PUG planner poll is closed.")
-        if user_id in self.declined_ids:
-            self.declined_ids.remove(user_id)
-            return False
-
+        removed = False
         for slot in self.open_slots(now):
             if user_id in slot.rsvp_ids:
                 slot.rsvp_ids.remove(user_id)
-        self.declined_ids.append(user_id)
-        return True
+                removed = True
+        if user_id in self.declined_ids:
+            self.declined_ids.remove(user_id)
+        return removed
+
+    def toggle_declined(self, user_id: int, now: float | None = None) -> bool:
+        """Deprecated alias: clears RSVPs on all open slots."""
+        return self.clear_rsvps(user_id, now=now)
 
     def leading_open_slot(self, now: float | None = None) -> PlanSlot | None:
         """Return the open slot with the most RSVPs (earliest tie-break), or None if all empty."""

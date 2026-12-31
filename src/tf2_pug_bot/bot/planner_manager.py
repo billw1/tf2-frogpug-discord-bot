@@ -48,9 +48,14 @@ class PlanManager:
         self.store = store
         self._locks: dict[str, asyncio.Lock] = {}
         self._io_locks: dict[str, asyncio.Lock] = {}
+        self._event_locks: dict[str, asyncio.Lock] = {}
         self._messages: dict[str, discord.Message] = {}
         self._last_open_slots: dict[str, tuple[int, ...]] = {}
         self._event_cache: dict[str, tuple[str, int]] = {}
+        self._event_objects: dict[str, discord.ScheduledEvent] = {}
+        self._event_sync_tasks: dict[str, asyncio.Task[None]] = {}
+        self._event_sync_dirty: dict[str, bool] = {}
+        self._event_sync_debounce: float = 3.0
         self._ticker_task: asyncio.Task[None] | None = None
         self._started = False
         # Coalescing & rate-limit protection for simultaneous RSVP bursts
@@ -77,6 +82,13 @@ class PlanManager:
         if lock is None:
             lock = asyncio.Lock()
             self._io_locks[plan_id] = lock
+        return lock
+
+    def _event_lock_for(self, plan_id: str) -> asyncio.Lock:
+        lock = self._event_locks.get(plan_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._event_locks[plan_id] = lock
         return lock
 
     @staticmethod
@@ -203,10 +215,14 @@ class PlanManager:
         ):
             self._ticker_task.cancel()
         self._ticker_task = None
-        for task in list(self._refresh_tasks.values()):
+        for task in [
+            *self._refresh_tasks.values(),
+            *self._event_sync_tasks.values(),
+        ]:
             if not task.done() and task is not current:
                 task.cancel()
         self._refresh_tasks.clear()
+        self._event_sync_tasks.clear()
         self._started = False
 
     async def _ticker_loop(self) -> None:
@@ -390,29 +406,36 @@ class PlanManager:
         loc_channel = pug_ch or poll_channel
         location = f"#{getattr(loc_channel, 'name', 'pug')}"[:100]
         description = (
-            f"Planned TF2 Highlander PUG — {canon} ({count}/{plan.max_players} RSVPs). "
-            f"RSVP in #{poll_channel.name}."
+            f"Planned TF2 Highlander PUG — {canon} ({count}/{plan.max_players} players). "
+            f"Sign up in #{poll_channel.name}."
         )
 
         if plan.scheduled_event_id is not None:
             try:
-                existing = await guild.fetch_scheduled_event(plan.scheduled_event_id)
-                await existing.edit(
+                existing = self._event_objects.get(plan.plan_id)
+                if existing is None or existing.id != plan.scheduled_event_id:
+                    existing = await guild.fetch_scheduled_event(
+                        plan.scheduled_event_id
+                    )
+                updated = await existing.edit(
                     name=title,
                     description=description,
                     start_time=start_dt,
                     end_time=end_dt,
                     location=location,
                 )
+                self._event_objects[plan.plan_id] = updated or existing
                 self._event_cache[plan.plan_id] = (title, ann_slot.timestamp)
                 return
             except discord.NotFound:
                 plan.scheduled_event_id = None
                 self._event_cache.pop(plan.plan_id, None)
+                self._event_objects.pop(plan.plan_id, None)
             except discord.Forbidden as exc:
                 if getattr(exc, "code", None) == 180000:
                     plan.scheduled_event_id = None
                     self._event_cache.pop(plan.plan_id, None)
+                    self._event_objects.pop(plan.plan_id, None)
                 else:
                     logger.warning("Failed to update planned Discord event: %s", exc)
                     return
@@ -431,6 +454,7 @@ class PlanManager:
                 location=location,
             )
             plan.scheduled_event_id = event.id
+            self._event_objects[plan.plan_id] = event
             self._event_cache[plan.plan_id] = (title, ann_slot.timestamp)
             self.store.save_plan(plan)
         except (discord.Forbidden, discord.HTTPException) as exc:
@@ -444,8 +468,13 @@ class PlanManager:
             return
         plan.scheduled_event_id = None
         self._event_cache.pop(plan.plan_id, None)
+        cached_ev = self._event_objects.pop(plan.plan_id, None)
         try:
-            event = await guild.fetch_scheduled_event(event_id)
+            event = (
+                cached_ev
+                if cached_ev is not None and cached_ev.id == event_id
+                else await guild.fetch_scheduled_event(event_id)
+            )
             if event.status == discord.EventStatus.active:
                 await event.end()
             else:
@@ -555,19 +584,17 @@ class PlanManager:
         canon = format_slot_canonical_time(slot_ts, plan.tz)
         pug_link = self._pug_channel_mention(guild, channel.id)
 
-        if reason == "confident":
+        if within_reminder:
+            mins_left = max(1, round((slot_ts - now) / 60))
             headline = (
-                f"🟢 **{canon}** (<t:{slot_ts}:t> · <t:{slot_ts}:R>) PUG is on! "
-                f"(**{count}/{plan.max_players}**)"
+                f"🟢 **{canon} PUG in {mins_left}m** ({count}/{plan.max_players}) — "
+                f"starts <t:{slot_ts}:R> at <t:{slot_ts}:t>, join the queue in {pug_link} when you're ready."
             )
         else:
             headline = (
-                f"📣 **{canon}** (<t:{slot_ts}:t> · <t:{slot_ts}:R>) PUG! "
-                f"(**{count}/{plan.max_players}**)"
+                f"🟢 **{canon} PUG confirmed** ({count}/{plan.max_players}) — "
+                f"starts <t:{slot_ts}:R> at <t:{slot_ts}:t>, join the queue in {pug_link} when you're ready."
             )
-
-        if within_reminder:
-            headline += f" — join {pug_link}!"
 
         lines = [headline]
         if slot and slot.rsvp_ids:
@@ -607,9 +634,18 @@ class PlanManager:
         canon = format_slot_canonical_time(slot_ts, plan.tz)
         pug_link = self._pug_channel_mention(guild, channel.id)
 
-        lines = [
-            f"⏰ **{canon}** (<t:{slot_ts}:t>) PUG <t:{slot_ts}:R> — join {pug_link}!"
-        ]
+        mins_left = max(1, round((slot_ts - now) / 60))
+        if mins_left < 60:
+            rem_line = (
+                f"⏰ **{canon} PUG in {mins_left}m** (<t:{slot_ts}:t>) — "
+                f"join the queue in {pug_link} when you're ready."
+            )
+        else:
+            rem_line = (
+                f"⏰ **{canon} PUG reminder** — starts <t:{slot_ts}:R> at <t:{slot_ts}:t>, "
+                f"join the queue in {pug_link} when you're ready."
+            )
+        lines = [rem_line]
         if ann_slot.rsvp_ids:
             lines.append(
                 " ".join(plan.format_user_label(uid) for uid in ann_slot.rsvp_ids)
@@ -719,7 +755,7 @@ class PlanManager:
             else None
         )
         content = (
-            f"{role.mention} **{plan.min_rsvps}+** for PUG tonight!"
+            f"{role.mention} Highlander PUG tonight? RSVP below"
             if role is not None
             else None
         )
@@ -853,14 +889,13 @@ class PlanManager:
 
                 async with self._io_lock_for(plan_id):
                     now = time.time()
-                    if need_event_sync and live_plan.announced_slot_ts is not None:
-                        await self._sync_planned_event(
-                            guild, channel, live_plan, now=now
-                        )
                     await self._refresh_poll_message_locked(
                         guild, channel, live_plan, now=now
                     )
                     self._refresh_last_edit[plan_id] = time.monotonic()
+
+                if need_event_sync and live_plan.announced_slot_ts is not None:
+                    self._schedule_event_sync(guild, channel, plan_id)
 
                 if first_pass_done is not None:
                     first_pass_done.set()
@@ -875,6 +910,40 @@ class PlanManager:
         finally:
             if first_pass_done is not None:
                 first_pass_done.set()
+
+    def _schedule_event_sync(
+        self,
+        guild: discord.Guild,
+        channel: discord.TextChannel,
+        plan_id: str,
+    ) -> None:
+        """Debounce Scheduled Event updates in the background so poll edits stay instant."""
+        self._refresh_context[plan_id] = (guild, channel)
+        self._event_sync_dirty[plan_id] = True
+        existing = self._event_sync_tasks.get(plan_id)
+        if existing is None or existing.done():
+            self._event_sync_tasks[plan_id] = asyncio.create_task(
+                self._event_sync_worker(plan_id)
+            )
+
+    async def _event_sync_worker(self, plan_id: str) -> None:
+        try:
+            while self._event_sync_dirty.pop(plan_id, False):
+                if self._event_sync_debounce > 0:
+                    await asyncio.sleep(self._event_sync_debounce)
+                ctx = self._refresh_context.get(plan_id)
+                live_plan = self.store.get(plan_id)
+                if ctx is None or live_plan is None or live_plan.closed:
+                    return
+                guild, channel = ctx
+                async with self._event_lock_for(plan_id):
+                    await self._sync_planned_event(
+                        guild, channel, live_plan, now=time.time()
+                    )
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            logger.exception("Planned event sync worker error for plan %s", plan_id)
 
     async def _handle_rsvp_click(
         self,
@@ -959,15 +1028,20 @@ class PlanManager:
             refresh_on_error=True,
         )
 
-    async def handle_cant_play(
+    async def handle_clear_rsvps(
         self, interaction: discord.Interaction, plan_id: str
     ) -> None:
         await self._handle_rsvp_click(
             interaction,
             plan_id,
-            lambda p, uid, ts: p.toggle_declined(uid, now=ts),
+            lambda p, uid, ts: p.clear_rsvps(uid, now=ts),
             refresh_on_error=False,
         )
+
+    async def handle_cant_play(
+        self, interaction: discord.Interaction, plan_id: str
+    ) -> None:
+        await self.handle_clear_rsvps(interaction, plan_id)
 
     async def _post_rsvp_update_locked(
         self,
@@ -1023,26 +1097,37 @@ class PlanManager:
             if target is None or target.timestamp <= now:
                 target = plan.leading_open_slot(now)
 
-            role = find_role_by_name(guild, plan.ping_role_name)
-            prefix = f"{role.mention} — " if role is not None else ""
+            if target is None:
+                await interaction.response.send_message(
+                    "No players signed up yet.",
+                    ephemeral=True,
+                )
+                return
 
-            if target is not None:
-                canon = format_slot_canonical_time(target.timestamp, plan.tz)
-                count = len(target.rsvp_ids)
-                needed = plan.max_players - count
-                if needed > 0:
-                    msg_text = (
-                        f"{prefix}**+{needed} needed** for **{canon}** "
-                        f"(<t:{target.timestamp}:t> · <t:{target.timestamp}:R>) PUG! "
-                        f"({count}/{plan.max_players})"
-                    )
-                else:
-                    msg_text = (
-                        f"{prefix}**{canon}** (<t:{target.timestamp}:t> · <t:{target.timestamp}:R>) "
-                        f"PUG is at **{count}/{plan.max_players}** — subs welcome!"
-                    )
+            count = len(target.rsvp_ids)
+            if count >= plan.max_players:
+                await interaction.response.send_message(
+                    f"Already at **{count}/{plan.max_players}** players — no fills needed.",
+                    ephemeral=True,
+                )
+                return
+
+            role = find_role_by_name(guild, plan.ping_role_name)
+            prefix = f"{role.mention} " if role is not None else ""
+            canon = format_slot_canonical_time(target.timestamp, plan.tz)
+
+            if count < plan.min_rsvps:
+                needed = plan.min_rsvps - count
+                msg_text = (
+                    f"{prefix}**{needed} more** to confirm **{canon}** PUG "
+                    f"({count}/{plan.min_rsvps}) — starts <t:{target.timestamp}:R> at <t:{target.timestamp}:t>"
+                )
             else:
-                msg_text = f"{prefix}**{plan.min_rsvps}+** for PUG tonight!"
+                needed = plan.max_players - count
+                msg_text = (
+                    f"{prefix}**{needed} more** to fill **{canon}** PUG "
+                    f"({count}/{plan.max_players}) — starts <t:{target.timestamp}:R> at <t:{target.timestamp}:t>"
+                )
 
             plan.record_fill_ping(now)
             self.store.save_plan(plan)
@@ -1058,14 +1143,38 @@ class PlanManager:
                 ),
             )
 
-        role_note = (
-            ""
-            if role is not None or not plan.ping_role_name
-            else f" *(Note: role @{plan.ping_role_name} was not found)*"
+        if role is None and plan.ping_role_name:
+            await interaction.response.send_message(
+                f"⚠️ Sent without role ping (role @{plan.ping_role_name} not found).",
+                ephemeral=True,
+            )
+            return
+        await self._ack_silent(interaction)
+
+    @staticmethod
+    def _format_host_panel_content(
+        plan: PugPlan, *, note: str | None = None
+    ) -> str:
+        ann = plan.announced_slot()
+        status = (
+            f"Target: **{format_slot_canonical_time(ann.timestamp, plan.tz)}** (<t:{ann.timestamp}:t>)"
+            if ann is not None
+            else "No target time set."
         )
-        await interaction.response.send_message(
-            f"📣 Sent Call for Fills!{role_note}", ephemeral=True
-        )
+        base = f"⚙️ **Host Controls**\n{status}"
+        return f"{base}\n*{note}*" if note else base
+
+    @staticmethod
+    async def _update_host_panel(
+        interaction: discord.Interaction,
+        content: str,
+        *,
+        view: discord.ui.View | None = None,
+    ) -> None:
+        try:
+            await interaction.edit_original_response(content=content, view=view)
+        except (discord.NotFound, discord.HTTPException):
+            pass
 
     async def handle_host_panel(
         self, interaction: discord.Interaction, plan_id: str
@@ -1083,14 +1192,8 @@ class PlanManager:
             return
         _, _, plan = resolved
         view = PlanHostControlView(self, plan)
-        ann = plan.announced_slot()
-        status = (
-            f"Target: **{format_slot_canonical_time(ann.timestamp, plan.tz)}** (<t:{ann.timestamp}:t>)"
-            if ann is not None
-            else "No target time set."
-        )
         await interaction.response.send_message(
-            f"⚙️ **Host Controls**\n{status}",
+            self._format_host_panel_content(plan),
             view=view,
             ephemeral=True,
         )
@@ -1109,7 +1212,7 @@ class PlanManager:
         if resolved is None:
             return
         guild, channel, plan = resolved
-        await interaction.response.defer(ephemeral=True)
+        await self._ack_silent(interaction)
 
         async with self._lock_for(plan_id):
             now = time.time()
@@ -1118,11 +1221,15 @@ class PlanManager:
                 await self._delete_planned_event(guild, plan)
                 self.store.save_plan(plan)
                 await self._refresh_poll_message_locked(guild, channel, plan, now=now)
-                msg = "Cleared announced target PUG time."
+                note = "Cleared target time."
             else:
                 if not plan.is_slot_open(slot_ts, now=now):
-                    await interaction.followup.send(
-                        "❌ That time slot has already passed.", ephemeral=True
+                    await self._update_host_panel(
+                        interaction,
+                        self._format_host_panel_content(
+                            plan, note="That time slot has already passed."
+                        ),
+                        view=PlanHostControlView(self, plan, now=now),
                     )
                     return
                 await self._announce_slot_locked(
@@ -1136,9 +1243,13 @@ class PlanManager:
                 )
                 await self._refresh_poll_message_locked(guild, channel, plan, now=now)
                 canon = format_slot_canonical_time(slot_ts, plan.tz)
-                msg = f"📣 Announced **{canon}** (<t:{slot_ts}:t>) as the target PUG time!"
+                note = f"Announced {canon}."
 
-        await interaction.followup.send(msg, ephemeral=True)
+        await self._update_host_panel(
+            interaction,
+            self._format_host_panel_content(plan, note=note),
+            view=PlanHostControlView(self, plan, now=now),
+        )
 
     async def handle_host_manual_reminder(
         self, interaction: discord.Interaction, plan_id: str
@@ -1154,17 +1265,26 @@ class PlanManager:
         if resolved is None:
             return
         guild, channel, plan = resolved
-        await interaction.response.defer(ephemeral=True)
+        await self._ack_silent(interaction)
 
+        now = time.time()
         async with self._lock_for(plan_id):
             if plan.announced_slot() is None:
-                await interaction.followup.send(
-                    "No target PUG time is announced yet.", ephemeral=True
+                await self._update_host_panel(
+                    interaction,
+                    self._format_host_panel_content(
+                        plan, note="No target time set yet."
+                    ),
+                    view=PlanHostControlView(self, plan, now=now),
                 )
                 return
-            await self._send_reminder_locked(guild, channel, plan, now=time.time())
+            await self._send_reminder_locked(guild, channel, plan, now=now)
 
-        await interaction.followup.send("🔔 Sent reminder ping to RSVPs!", ephemeral=True)
+        await self._update_host_panel(
+            interaction,
+            self._format_host_panel_content(plan, note="Reminder sent."),
+            view=PlanHostControlView(self, plan, now=now),
+        )
 
     async def handle_host_close(
         self, interaction: discord.Interaction, plan_id: str
@@ -1180,7 +1300,7 @@ class PlanManager:
         if resolved is None:
             return
         guild, channel, plan = resolved
-        await interaction.response.defer(ephemeral=True)
+        await self._ack_silent(interaction)
 
         async with self._lock_for(plan_id):
             now = time.time()
@@ -1192,7 +1312,7 @@ class PlanManager:
             self._last_open_slots.pop(plan.plan_id, None)
             self._event_cache.pop(plan.plan_id, None)
 
-        await interaction.followup.send("🔒 Closed the PUG planner poll.", ephemeral=True)
+        await self._update_host_panel(interaction, "🔒 Poll closed.", view=None)
 
     async def handle_host_sim_fill(
         self, interaction: discord.Interaction, plan_id: str, *, mode: str
@@ -1201,7 +1321,7 @@ class PlanManager:
             return
         if not self._is_pug_host_or_admin(interaction.user) or not self.config.dev_mode:
             await interaction.response.send_message(
-                "Simulated RSVPs require `dev_mode = true` and Host/Admin permissions.",
+                "Simulated players require `dev_mode = true` and Host/Admin permissions.",
                 ephemeral=True,
             )
             return
@@ -1209,7 +1329,7 @@ class PlanManager:
         if resolved is None:
             return
         guild, channel, plan = resolved
-        await interaction.response.defer(ephemeral=True)
+        await self._ack_silent(interaction)
 
         async with self._lock_for(plan_id):
             now = time.time()
@@ -1217,8 +1337,12 @@ class PlanManager:
             if target is None or target.timestamp <= now:
                 open_slots = plan.open_slots(now)
                 if not open_slots:
-                    await interaction.followup.send(
-                        "No open time slots remain.", ephemeral=True
+                    await self._update_host_panel(
+                        interaction,
+                        self._format_host_panel_content(
+                            plan, note="No open time slots remain."
+                        ),
+                        view=PlanHostControlView(self, plan, now=now),
                     )
                     return
                 target = plan.leading_open_slot(now) or open_slots[0]
@@ -1233,7 +1357,10 @@ class PlanManager:
             await self._post_rsvp_update_locked(guild, channel, plan, now=now)
             canon = format_slot_canonical_time(target.timestamp, plan.tz)
 
-        await interaction.followup.send(
-            f"🤖 Added **{len(added)}** simulated RSVP(s) to **{canon}**.",
-            ephemeral=True,
+        await self._update_host_panel(
+            interaction,
+            self._format_host_panel_content(
+                plan, note=f"Added {len(added)} simulated player(s) to {canon}."
+            ),
+            view=PlanHostControlView(self, plan, now=now),
         )

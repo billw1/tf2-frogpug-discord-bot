@@ -133,35 +133,30 @@ async def test_plan_embed_displays_aedt_local_time_and_rsvp_lists() -> None:
     plan.toggle_rsvp(101, slots[0], now=now)
     plan.toggle_rsvp(102, slots[0], now=now)
     plan.toggle_rsvp(101, slots[2], now=now)
-    plan.toggle_declined(103, now=now)
     plan.set_announced_slot(slots[2], reason="host", now=now)
 
     embed = build_plan_embed(plan, guild=guild, config=cfg, pug_channel_id=11, now=now)
     assert embed.title == "📅 Highlander PUG"
-    # No date clutter in title; description only links #pug-channel when different from poll channel
+    # No date clutter and no separate top banner — chosen slot is highlighted in place
     assert "Dec" not in embed.title
-    assert embed.description == "Queue in <#11>"
-
-    # When poll is in the same channel as pug_channel_id, description is omitted (no duplicate line)
-    same_ch_embed = build_plan_embed(plan, guild=guild, config=cfg, pug_channel_id=10, now=now)
-    assert same_ch_embed.description is None
+    assert embed.description is None
 
     fields_by_name = {f.name: f.value for f in embed.fields}
-    # Target 8pm AEDT slot carries the ★ highlight (⚠️ because 1/18 < 14 min_rsvps)
+    # Target 8pm AEDT slot is highlighted in place with the #pugbot link and natural phrasing
     slot2_name = next(n for n in fields_by_name if "8pm AEDT" in n)
-    assert slot2_name.startswith("⚠️ ") and "★" in slot2_name
-    assert f"<t:{slots[2]}:t>" in fields_by_name[slot2_name]
-    # 6pm AEDT field lists both Alice and Bob + local time inline
+    assert slot2_name.startswith("⚠️ ")
+    assert f"PUG <t:{slots[2]}:R> at <t:{slots[2]}:t>" in fields_by_name[slot2_name]
+    assert "<#11>" in fields_by_name[slot2_name]
+    # 6pm AEDT field lists both Alice and Bob with natural phrasing
     slot0_name = next(n for n in fields_by_name if "6pm AEDT" in n)
-    assert f"<t:{slots[0]}:t>" in fields_by_name[slot0_name]
+    assert f"Starts <t:{slots[0]}:R> at <t:{slots[0]}:t>" in fields_by_name[slot0_name]
     assert "<@101>" in fields_by_name[slot0_name]
     assert "<@102>" in fields_by_name[slot0_name]
 
-    # Can't Play field shows Charlie
-    declined_name = next(n for n in fields_by_name if "Can't Play" in n)
-    assert "<@103>" in fields_by_name[declined_name]
+    # No Can't Play field
+    assert not any("Can't Play" in n for n in fields_by_name)
 
-    # Button labels show AEDT + counts + star, and stay enabled for future slots
+    # Button labels show AEDT + counts + star, Clear replaces Can't Play
     bot, _, _, _, _ = _make_guild_and_channel()
     manager = PlanManager(bot, cfg, PugPlanStore(Path("unused_nonexistent.json")))
     view = PlanPollView(manager, plan, now=now)
@@ -169,6 +164,9 @@ async def test_plan_embed_displays_aedt_local_time_and_rsvp_lists() -> None:
     assert slot_buttons[0].label == "6pm AEDT (2)"
     assert slot_buttons[2].label == "8pm AEDT (1) ★"
     assert all(not b.disabled for b in slot_buttons)
+    clear_buttons = [c for c in view.children if getattr(c, "custom_id", "").startswith("pug_plan:clear:")]
+    assert len(clear_buttons) == 1
+    assert clear_buttons[0].label == "Clear"
 
     # Setup preview embed shows both AEDT and local time (and no Tomorrow button)
     draft = PlanDraft.from_config(
@@ -246,8 +244,8 @@ async def test_manager_tick_announce_reminder_live_handoff_and_close(
     assert plan.scheduled_event_id == created_event.id
     assert poll_msg.reply.await_count == 1
     ann_text = poll_msg.reply.call_args.args[0]
-    assert "7pm AEDT" in ann_text
-    assert f"<t:{slots[0]}:t>" in ann_text
+    assert "**7pm AEDT PUG confirmed**" in ann_text
+    assert f"starts <t:{slots[0]}:R> at <t:{slots[0]}:t>" in ann_text
     assert "<@101>" in ann_text
     guild.create_scheduled_event.assert_awaited_once()
     assert guild.create_scheduled_event.call_args.kwargs["name"].startswith(
@@ -262,7 +260,8 @@ async def test_manager_tick_announce_reminder_live_handoff_and_close(
     await manager.run_tick(now=slots[0] - 900)
     assert poll_msg.reply.await_count == 2
     rem_text = poll_msg.reply.call_args.args[0]
-    assert "7pm AEDT" in rem_text
+    assert "**7pm AEDT PUG in 15m**" in rem_text
+    assert f"<t:{slots[0]}:t>" in rem_text
     assert "<#11>" in rem_text
     assert "<@105>" in rem_text
 
@@ -311,8 +310,6 @@ async def test_call_for_fills_permissions_and_cooldown(
         now=now,
     )
     plan.message_id = poll_msg.id
-    for uid in range(1, 16):
-        plan.toggle_rsvp(uid, slots[0], now=now)
     store.save_plan(plan)
 
     def _interaction(member: MagicMock) -> MagicMock:
@@ -322,7 +319,33 @@ async def test_call_for_fills_permissions_and_cooldown(
         inter.channel = channel
         inter.response = MagicMock()
         inter.response.send_message = AsyncMock()
+        inter.response.defer = AsyncMock()
+        inter.edit_original_response = AsyncMock()
         return inter
+
+    # 0 RSVPs -> Call for Fills button is disabled and handler sends ephemeral notice without pinging
+    view_empty = PlanPollView(manager, plan, now=now)
+    fills_btn_empty = next(
+        c for c in view_empty.children if getattr(c, "custom_id", "").startswith("pug_plan:fills:")
+    )
+    assert fills_btn_empty.disabled is True
+
+    host = _make_member(201, role_names=["Pug Hosts"])
+    inter_empty = _interaction(host)
+    await manager.handle_call_for_fills(inter_empty, plan.plan_id)
+    assert "No players" in inter_empty.response.send_message.call_args.args[0]
+    assert poll_msg.reply.await_count == 0
+
+    # Start below min_rsvps (11/14) -> button enabled, asks for 3 more to confirm
+    for uid in range(1, 12):
+        plan.toggle_rsvp(uid, slots[0], now=now)
+    store.save_plan(plan)
+
+    view_partial = PlanPollView(manager, plan, now=now)
+    fills_btn_partial = next(
+        c for c in view_partial.children if getattr(c, "custom_id", "").startswith("pug_plan:fills:")
+    )
+    assert fills_btn_partial.disabled is False
 
     # Non-host is rejected
     regular = _make_member(200, role_names=["Pugger"])
@@ -331,22 +354,51 @@ async def test_call_for_fills_permissions_and_cooldown(
     assert "Only **Pug Hosts**" in inter_non_host.response.send_message.call_args.args[0]
     assert poll_msg.reply.await_count == 0
 
-    # Pug Host succeeds -> pings @Pugger with "Need 3 more" + AEDT & local timestamp
-    host = _make_member(201, role_names=["Pug Hosts"])
+    # Pug Host succeeds below min_rsvps -> asks for 3 more to confirm (11/14), silent ack (no ephemeral spam)
     inter_host = _interaction(host)
     await manager.handle_call_for_fills(inter_host, plan.plan_id)
     assert poll_msg.reply.await_count == 1
+    inter_host.response.defer.assert_awaited_once()
+    inter_host.response.send_message.assert_not_awaited()
     fill_text = poll_msg.reply.call_args.args[0]
     assert "<@&555>" in fill_text
-    assert "+3 needed" in fill_text
-    assert "8pm AEDT" in fill_text
-    assert f"<t:{slots[0]}:t>" in fill_text
+    assert "**3 more** to confirm **8pm AEDT** PUG (11/14)" in fill_text
+    assert f"starts <t:{slots[0]}:R> at <t:{slots[0]}:t>" in fill_text
 
     # Immediate second click hits cooldown
     inter_host_2 = _interaction(host)
     await manager.handle_call_for_fills(inter_host_2, plan.plan_id)
     assert "cooldown" in inter_host_2.response.send_message.call_args.args[0].lower()
     assert poll_msg.reply.await_count == 1
+
+    # Once >= min_rsvps (15/18) and cooldown expires -> asks for 3 more to fill (15/18)
+    for uid in range(12, 16):
+        plan.toggle_rsvp(uid, slots[0], now=now)
+    store.save_plan(plan)
+    later = now + 15 * 60 + 1
+    monkeypatch.setattr("tf2_pug_bot.bot.planner_manager.time.time", lambda: later)
+    inter_host_3 = _interaction(host)
+    await manager.handle_call_for_fills(inter_host_3, plan.plan_id)
+    assert poll_msg.reply.await_count == 2
+    fill_text_2 = poll_msg.reply.call_args.args[0]
+    assert "**3 more** to fill **8pm AEDT** PUG (15/18)" in fill_text_2
+
+    # At 18/18 -> button disabled and handler blocks pinging without sending a message
+    for uid in range(16, 19):
+        plan.toggle_rsvp(uid, slots[0], now=later)
+    store.save_plan(plan)
+    view_full = PlanPollView(manager, plan, now=later)
+    fills_btn_full = next(
+        c for c in view_full.children if getattr(c, "custom_id", "").startswith("pug_plan:fills:")
+    )
+    assert fills_btn_full.disabled is True
+
+    even_later = later + 15 * 60 + 1
+    monkeypatch.setattr("tf2_pug_bot.bot.planner_manager.time.time", lambda: even_later)
+    inter_host_full = _interaction(host)
+    await manager.handle_call_for_fills(inter_host_full, plan.plan_id)
+    assert "no fills needed" in inter_host_full.response.send_message.call_args.args[0].lower()
+    assert poll_msg.reply.await_count == 2
 
 
 async def test_cleanup_orphaned_events_and_stale_message_protection(
@@ -466,6 +518,7 @@ async def test_post_from_draft_interactive_rsvps_and_persistent_views(
     inter_sim.channel = channel
     inter_sim.response = MagicMock()
     inter_sim.response.defer = AsyncMock()
+    inter_sim.edit_original_response = AsyncMock()
     inter_sim.followup = MagicMock()
     inter_sim.followup.send = AsyncMock()
 
@@ -474,6 +527,8 @@ async def test_post_from_draft_interactive_rsvps_and_persistent_views(
     assert plan.announced_reason == "confident"
     assert len(plan.get_slot(slots[1]).rsvp_ids) == 4
     assert poll_msg.reply.await_count == 1
+    inter_sim.edit_original_response.assert_awaited_once()
+    inter_sim.followup.send.assert_not_awaited()
 
     # Simulated bot restart reloads from disk and re-registers persistent views
     bot2 = MagicMock()
@@ -543,4 +598,70 @@ async def test_planner_rsvp_burst_coalesces_message_edits_and_throttles_errors(
     assert 1 <= poll_msg.edit.await_count <= 2
     assert all(i.followup.send.await_count == 0 for i in inters)
     await manager.close()
+
+
+async def test_confirmed_slot_toggle_updates_poll_without_waiting_on_scheduled_event(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import asyncio
+
+    tz = resolve_timezone("Australia/Sydney")
+    slots = parse_time_slots("8pm", date(2026, 12, 29), tz)
+    now = slots[0] - 7200
+    monkeypatch.setattr("tf2_pug_bot.bot.planner_manager.time.time", lambda: now)
+
+    bot, guild, channel, poll_msg, created_event = _make_guild_and_channel()
+    # Simulate a heavily rate-limited Discord Scheduled Event edit (e.g. 2 seconds)
+    event_edit_started = asyncio.Event()
+    release_event_edit = asyncio.Event()
+
+    async def _slow_event_edit(*args, **kwargs):
+        event_edit_started.set()
+        await release_event_edit.wait()
+        return created_event
+
+    created_event.edit = AsyncMock(side_effect=_slow_event_edit)
+
+    cfg = BotConfig(team_size=9, plans_file=tmp_path / "plans.json")
+    store = PugPlanStore(cfg.plans_file)
+    manager = PlanManager(bot, cfg, store)
+    manager._event_sync_debounce = 0.01
+
+    plan = PugPlan.create(
+        guild_id=1,
+        channel_id=10,
+        creator_id=99,
+        slot_timestamps=slots,
+        max_players=18,
+        min_rsvps=14,
+        confident_rsvps=18,
+        now=now,
+    )
+    plan.message_id = poll_msg.id
+    plan.set_announced_slot(slots[0], reason="host", now=now)
+    plan.scheduled_event_id = created_event.id
+    manager._event_objects[plan.plan_id] = created_event
+    store.save_plan(plan)
+
+    inter = MagicMock(spec=discord.Interaction)
+    inter.user = _make_member(101)
+    inter.guild = guild
+    inter.channel = channel
+    inter.response = MagicMock()
+    inter.response.defer = AsyncMock()
+
+    # Clicking the confirmed slot must complete the poll edit immediately without waiting on event.edit
+    await asyncio.wait_for(
+        manager.handle_slot_toggle(inter, plan.plan_id, slots[0]),
+        timeout=0.5,
+    )
+    assert poll_msg.edit.await_count == 1
+    assert 101 in plan.get_slot(slots[0]).rsvp_ids
+
+    # Background debounced event sync still fires and reuses cached ScheduledEvent (no extra fetch!)
+    await asyncio.wait_for(event_edit_started.wait(), timeout=0.5)
+    guild.fetch_scheduled_event.assert_not_awaited()
+    release_event_edit.set()
+    await manager.close()
+
 

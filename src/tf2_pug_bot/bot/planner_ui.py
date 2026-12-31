@@ -149,9 +149,9 @@ def build_plan_setup_embed(
 
     future, past = draft.resolve_timestamps(current)
     desc = (
-        f"**Channel:** <#{draft.target_channel_id}> · **Ping:** {ping_text}\n"
-        f"**Threshold:** {draft.min_rsvps}+ ({draft.announce_before_minutes}m before) "
-        f"/ {draft.confident_rsvps} early · **Reminder:** {draft.reminder_before_minutes}m"
+        f"Posting in <#{draft.target_channel_id}> · Ping: {ping_text}\n"
+        f"Confirms at {draft.min_rsvps}+ ({draft.announce_before_minutes}m before) "
+        f"or {draft.confident_rsvps} early · Reminds {draft.reminder_before_minutes}m before"
     )
 
     embed = discord.Embed(
@@ -161,7 +161,7 @@ def build_plan_setup_embed(
     )
 
     lines = [
-        f"• **{format_slot_canonical_time(ts, tz)}** (<t:{ts}:t> · <t:{ts}:R>)"
+        f"• **{format_slot_canonical_time(ts, tz)}** — <t:{ts}:R> at <t:{ts}:t>"
         for ts in future
     ]
     if past:
@@ -190,13 +190,13 @@ class PlanCustomizeModal(discord.ui.Modal, title="Edit PUG Poll"):
             max_length=150,
         )
         self.min_rsvps_input = discord.ui.TextInput(
-            label="Min RSVPs (deadline announce)",
+            label="Min players (deadline confirm)",
             default=str(draft.min_rsvps),
             required=True,
             max_length=6,
         )
         self.confident_rsvps_input = discord.ui.TextInput(
-            label="Confident RSVPs (early announce)",
+            label="Early confirm players",
             default=str(draft.confident_rsvps),
             required=True,
             max_length=6,
@@ -235,7 +235,7 @@ class PlanCustomizeModal(discord.ui.Modal, title="Edit PUG Poll"):
 
         if min_rsvps < 1 or confident_rsvps < min_rsvps:
             await interaction.response.send_message(
-                "❌ Ensure `1 ≤ Min RSVPs ≤ Confident RSVPs`.",
+                "❌ Ensure `1 ≤ Min players ≤ Early confirm players`.",
                 ephemeral=True,
             )
             return
@@ -387,11 +387,11 @@ def build_plan_embed(
         if ann_slot is not None:
             canon = format_slot_canonical_time(ann_slot.timestamp, tz)
             description = (
-                f"🏁 Closed · **{canon}** (<t:{ann_slot.timestamp}:t>) — "
-                f"**{len(ann_slot.rsvp_ids)}/{plan.max_players}**"
+                f"🏁 Poll closed — PUG was at <t:{ann_slot.timestamp}:t> ({canon}) "
+                f"with **{len(ann_slot.rsvp_ids)}/{plan.max_players}** signed up."
             )
         else:
-            description = "🏁 Closed"
+            description = "🏁 Poll closed."
     elif ann_slot is not None:
         ann_count = len(ann_slot.rsvp_ids)
         color = (
@@ -399,8 +399,6 @@ def build_plan_embed(
             if ann_count >= plan.min_rsvps
             else discord.Color.gold()
         )
-        if pug_channel_id and pug_channel_id != plan.channel_id:
-            description = f"Queue in <#{pug_channel_id}>"
     else:
         color = discord.Color.blurple()
 
@@ -417,28 +415,31 @@ def build_plan_embed(
         is_target = slot.timestamp == plan.announced_slot_ts
         if is_target:
             icon = "🟢" if count >= plan.min_rsvps else "⚠️"
-            field_name = f"{icon} {canon} · {count}/{plan.max_players} ★"
+            field_name = f"{icon} {canon} — {count}/{plan.max_players}"
+            pug_suffix = f" · Join <#{pug_channel_id}>" if pug_channel_id else ""
+            time_line = f"**PUG <t:{slot.timestamp}:R> at <t:{slot.timestamp}:t>**{pug_suffix}"
         elif count >= plan.min_rsvps:
-            field_name = f"🔥 {canon} · {count}/{plan.max_players}"
+            field_name = f"🔥 {canon} — {count}/{plan.max_players}"
+            time_line = f"Starts <t:{slot.timestamp}:R> at <t:{slot.timestamp}:t>"
         else:
-            field_name = f"{canon} · {count}/{plan.max_players}"
+            field_name = f"{canon} — {count}/{plan.max_players}"
+            time_line = f"Starts <t:{slot.timestamp}:R> at <t:{slot.timestamp}:t>"
 
-        local_part = f"<t:{slot.timestamp}:t> (<t:{slot.timestamp}:R>)"
         if slot.rsvp_ids:
             tags = [plan.format_user_label(uid) for uid in slot.rsvp_ids]
             players = _format_user_list_bounded(
-                tags, max_chars=max(60, per_slot_budget - len(local_part) - 4)
+                tags, max_chars=max(60, per_slot_budget - len(time_line) - 4)
             )
-            value = f"{local_part} — {players}"
+            value = f"{time_line}\n{players}"
         else:
-            value = local_part
+            value = time_line
 
         embed.add_field(name=field_name[:256], value=value[:1024], inline=False)
 
     if passed_slots:
         parts = [
             f"~~{format_slot_canonical_time(s.timestamp, tz)}~~ ({len(s.rsvp_ids)})"
-            + (" ★" if s.timestamp == plan.announced_slot_ts else "")
+            + (" 🟢" if s.timestamp == plan.announced_slot_ts else "")
             for s in passed_slots
         ]
         embed.add_field(
@@ -447,17 +448,9 @@ def build_plan_embed(
             inline=False,
         )
 
-    if plan.declined_ids:
-        declined_tags = [plan.format_user_label(uid) for uid in plan.declined_ids]
-        embed.add_field(
-            name=f"🚫 Can't Play ({len(plan.declined_ids)})",
-            value=_format_user_list_bounded(declined_tags, max_chars=450)[:1024],
-            inline=False,
-        )
-
     if not plan.closed:
         embed.set_footer(
-            text=f"{plan.min_rsvps}+ to confirm · {plan.reminder_before_minutes}m reminder"
+            text=f"Confirms at {plan.min_rsvps}+ players · Reminds {plan.reminder_before_minutes}m before start"
         )
     return embed
 
@@ -546,21 +539,31 @@ class PlanPollView(discord.ui.View):
             any_btn.callback = self._on_any_time
             self.add_item(any_btn)
 
-            cant_btn = discord.ui.Button(
-                label="Can't Play",
+            clear_btn = discord.ui.Button(
+                label="Clear",
                 style=discord.ButtonStyle.secondary,
-                emoji="🚫",
-                custom_id=f"pug_plan:cant:{plan.plan_id}"[:100],
+                emoji="✖️",
+                disabled=not has_open,
+                custom_id=f"pug_plan:clear:{plan.plan_id}"[:100],
                 row=util_row,
             )
-            cant_btn.callback = self._on_cant_play
-            self.add_item(cant_btn)
+            clear_btn.callback = self._on_clear_rsvps
+            self.add_item(clear_btn)
+
+            target_for_fills = plan.announced_slot()
+            if target_for_fills is None or target_for_fills.timestamp <= current:
+                target_for_fills = plan.leading_open_slot(current)
+            fills_disabled = (
+                not has_open
+                or target_for_fills is None
+                or len(target_for_fills.rsvp_ids) >= plan.max_players
+            )
 
             fills_btn = discord.ui.Button(
                 label="Call for Fills",
                 style=discord.ButtonStyle.primary,
                 emoji="📣",
-                disabled=not has_open,
+                disabled=fills_disabled,
                 custom_id=f"pug_plan:fills:{plan.plan_id}"[:100],
                 row=util_row,
             )
@@ -580,8 +583,8 @@ class PlanPollView(discord.ui.View):
     async def _on_any_time(self, interaction: discord.Interaction) -> None:
         await self.manager.handle_any_time(interaction, self.plan_id)
 
-    async def _on_cant_play(self, interaction: discord.Interaction) -> None:
-        await self.manager.handle_cant_play(interaction, self.plan_id)
+    async def _on_clear_rsvps(self, interaction: discord.Interaction) -> None:
+        await self.manager.handle_clear_rsvps(interaction, self.plan_id)
 
     async def _on_call_for_fills(self, interaction: discord.Interaction) -> None:
         await self.manager.handle_call_for_fills(interaction, self.plan_id)
