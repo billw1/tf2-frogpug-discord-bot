@@ -27,7 +27,7 @@ from tf2_pug_bot.bot.map_cards import (
     render_map_vote_result_banner,
 )
 from tf2_pug_bot.bot.planner_manager import PlanManager
-from tf2_pug_bot.bot.planner_ui import PLAN_EMBED_TITLE_PREFIX
+from tf2_pug_bot.bot.planner_ui import PLAN_EMBED_TITLE_PREFIX, find_role_by_name
 from tf2_pug_bot.bot.views import (
     MapVoteGridLayoutView,
     QueueNudgeView,
@@ -122,12 +122,23 @@ def is_player_queue_immune(member: discord.Member, config: BotConfig) -> bool:
     return False
 
 
+def _has_planner_component(msg: discord.Message) -> bool:
+    for row in getattr(msg, "components", ()) or ():
+        for child in getattr(row, "children", ()) or ():
+            cid = getattr(child, "custom_id", None)
+            if isinstance(cid, str) and cid.startswith("pug_plan:"):
+                return True
+    return False
+
+
 def is_stale_pug_message(msg: discord.Message, bot_user_id: int) -> bool:
     """Return True if `msg` is a stale active/cancelled PUG or ping message (never a finished archive)."""
     if msg.author.id != bot_user_id:
         return False
+    content = msg.content or ""
+    if "Select times you're free" in content or _has_planner_component(msg):
+        return False
     if not msg.embeds:
-        content = msg.content or ""
         return (
             bool(msg.components)
             or content.startswith(_PING_PREFIXES)
@@ -252,6 +263,7 @@ class PugCog(commands.Cog):
         self.planner = planner or PlanManager(
             bot, config, PugPlanStore(config.plans_file)
         )
+        self.planner.on_plan_state_changed = self._refresh_guild_queue_embeds
         if log_listener is not None:
             self.log_listener: SrcdsLogListener | None = log_listener
         elif (
@@ -376,10 +388,30 @@ class PugCog(commands.Cog):
             channel.guild, primary, next_queue=next_queue, force=force_vc
         )
         created_live = await self.live_events.sync(
-            channel.guild, channel.name, primary, next_queue=next_queue
+            channel.guild,
+            channel.name,
+            primary,
+            next_queue=next_queue,
+            adopt_event=lambda: self.planner.claim_planned_event_for_live(
+                channel.guild
+            ),
         )
         if created_live:
             await self.planner.on_live_event_started(channel.guild)
+
+    async def _refresh_guild_queue_embeds(self, guild_id: int) -> None:
+        """Refresh open QUEUE embeds in `guild_id` when planner state changes."""
+        guild = self.bot.get_guild(guild_id)
+        if guild is None:
+            return
+        for ch_id, state in list(self.channels.items()):
+            if state.session.phase != PugPhase.QUEUE or state.message is None:
+                continue
+            channel = guild.get_channel(ch_id)
+            if isinstance(channel, discord.TextChannel):
+                await self._trigger_coalesced_refresh(
+                    channel, state, keep_view=True, urgent=True
+                )
 
     def _schedule_presence_sync(
         self,
@@ -489,6 +521,12 @@ class PugCog(commands.Cog):
                 if session.sync_player(member_to_player(member, self.config)):
                     changed = True
         return changed
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(
+        self, payload: discord.RawMessageDeleteEvent
+    ) -> None:
+        await self.planner.on_message_deleted(payload.guild_id, payload.message_id)
 
     @commands.Cog.listener()
     async def on_member_update(
@@ -854,6 +892,7 @@ class PugCog(commands.Cog):
             dm_connect=self.config.dm_connect,
             class_emojis=class_emojis,
             active_is_live=self._active_pug_is_live(channel.id),
+            plan_notice=self.planner.get_queue_plan_notice(channel.guild.id),
         )
         view = build_view_for_phase(
             self, channel.id, session, class_emojis=class_emojis
@@ -1116,6 +1155,11 @@ class PugCog(commands.Cog):
         if state.session.phase != expected_phase:
             return
 
+        plan_notice = (
+            self.planner.get_queue_plan_notice(channel.guild.id)
+            if state.session.phase == PugPhase.QUEUE
+            else None
+        )
         embed = build_pug_embed(
             state.session,
             deadline_ts=state.deadline_ts,
@@ -1127,6 +1171,7 @@ class PugCog(commands.Cog):
             class_emojis=class_emojis,
             map_grid_attachment=grid_filename,
             active_is_live=self._active_pug_is_live(channel.id),
+            plan_notice=plan_notice,
         )
         # Timer-only updates edit just the embed so open dropdowns/buttons are never disturbed
         if keep_view and state.message is not None:
@@ -1854,6 +1899,7 @@ class PugCog(commands.Cog):
             self._schedule_queue_expiry(channel, state)
 
         elif session.phase == PugPhase.READY_UP:
+            self.planner.suppress_imminent_reminders(channel.guild.id)
             self._schedule_phase_timer(
                 channel,
                 state,
@@ -1960,6 +2006,8 @@ class PugCog(commands.Cog):
             else:
                 await self._set_ping(channel, state, plan.ping)
 
+        if plan.phase in (PugPhase.MODE_VOTE, PugPhase.CAPTAIN_VOLUNTEER):
+            await self.planner.on_pug_started(channel.guild)
         if plan.should_book and state.phase_seq == plan.phase_seq:
             asyncio.create_task(self._book_and_go_live(channel, state))
         if plan.should_drive_sim and state.phase_seq == plan.phase_seq:
@@ -3740,6 +3788,196 @@ class PugCog(commands.Cog):
     )
     async def cmd_plan(self, interaction: discord.Interaction) -> None:
         await self.planner.open_setup_wizard(interaction)
+
+    def _resolve_queue_channel_for_fills(
+        self, guild: discord.Guild, channel_id: int | None
+    ) -> tuple[int, ChannelPugState] | None:
+        if channel_id is not None:
+            st = self.channels.get(channel_id)
+            if st is not None and st.session.phase == PugPhase.QUEUE:
+                return channel_id, st
+        if self.config.pug_channel_id is not None:
+            st = self.channels.get(self.config.pug_channel_id)
+            if st is not None and st.session.phase == PugPhase.QUEUE:
+                return self.config.pug_channel_id, st
+        for cid, st in self.channels.items():
+            if st.session.phase == PugPhase.QUEUE and guild.get_channel(cid) is not None:
+                return cid, st
+        return None
+
+    async def handle_queue_ping_for_fills(
+        self, interaction: discord.Interaction, channel_id: int | None = None
+    ) -> None:
+        """Host-only Ping for Fills for the live queue, posting to #pug-announcements."""
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "Run this in a server text channel.", ephemeral=True
+            )
+            return
+        if not self._is_pug_host_or_admin(interaction.user):
+            await interaction.response.send_message(
+                f"Only **{self.config.pug_host_role_name}** or Administrators can ping for fills.",
+                ephemeral=True,
+            )
+            return
+
+        guild = interaction.guild
+        resolved = self._resolve_queue_channel_for_fills(guild, channel_id)
+        if resolved is None:
+            await interaction.response.send_message(
+                "No active PUG queue right now.", ephemeral=True
+            )
+            return
+        queue_ch_id, state = resolved
+
+        now = time.time()
+        async with state.lock:
+            if state.session.phase != PugPhase.QUEUE:
+                await interaction.response.send_message(
+                    "Queue is no longer open.", ephemeral=True
+                )
+                return
+            count = len(state.session.players)
+            max_players = state.session.max_players
+            is_next_queue = state.session.defer_ready_up
+            exclude_ids = set(state.session.players.keys())
+
+        live_state = self.live_matches.get(queue_ch_id)
+        if live_state is not None and live_state.session.phase != PugPhase.CANCELLED:
+            exclude_ids.update(live_state.session.players.keys())
+
+        if count == 0:
+            await interaction.response.send_message(
+                "No players in queue yet.", ephemeral=True
+            )
+            return
+        if count >= max_players:
+            await interaction.response.send_message(
+                f"Queue is already full (**{count}/{max_players}**) — no fills needed.",
+                ephemeral=True,
+            )
+            return
+
+        cooldown_rem = self.planner.fill_ping_cooldown_remaining(guild.id, now=now)
+        if cooldown_rem > 0:
+            mins, secs = divmod(cooldown_rem, 60)
+            wait_txt = f"{mins}m {secs}s" if mins else f"{secs}s"
+            await interaction.response.send_message(
+                f"⏳ Ping for Fills is on cooldown — try again in **{wait_txt}**.",
+                ephemeral=True,
+            )
+            return
+
+        ann_id = self.config.effective_announcements_channel_id
+        dest_channel = guild.get_channel(ann_id) if ann_id else None
+        if not isinstance(dest_channel, discord.TextChannel):
+            fallback = guild.get_channel(queue_ch_id)
+            dest_channel = (
+                fallback
+                if isinstance(fallback, discord.TextChannel)
+                else (
+                    interaction.channel
+                    if isinstance(interaction.channel, discord.TextChannel)
+                    else None
+                )
+            )
+        if dest_channel is None:
+            await interaction.response.send_message(
+                "Could not find a text channel to post the fill ping.",
+                ephemeral=True,
+            )
+            return
+
+        role = find_role_by_name(guild, self.config.planner_ping_role)
+        prefix = f"{role.mention} " if role is not None else ""
+        needed = max_players - count
+        if is_next_queue:
+            msg_text = (
+                f"{prefix}**{needed} more** needed for next PUG "
+                f"in <#{queue_ch_id}> ({count}/{max_players})"
+            )
+        else:
+            msg_text = (
+                f"{prefix}**{needed} more** needed "
+                f"in <#{queue_ch_id}> ({count}/{max_players})"
+            )
+
+        nearby = self.planner.get_nearby_available_players(
+            guild.id, now=now, exclude_ids=exclude_ids
+        )
+        pinged_count = 0
+        included_all_ids: list[int] = []
+        user_mentions: list[discord.Object] | bool = False
+        if nearby is not None:
+            budget = 2000 - len(msg_text) - 1
+            included_labels: list[str] = []
+            included_real_ids: list[int] = []
+            used = 0
+            for uid, label in nearby.users[:100]:
+                sep = " " if included_labels else ""
+                if used + len(sep) + len(label) > budget:
+                    break
+                included_labels.append(label)
+                included_all_ids.append(uid)
+                used += len(sep) + len(label)
+                if uid > 0:
+                    included_real_ids.append(uid)
+            if included_labels:
+                msg_text += "\n" + " ".join(included_labels)
+                pinged_count = len(included_labels)
+                if included_real_ids:
+                    user_mentions = [
+                        discord.Object(id=uid) for uid in included_real_ids
+                    ]
+
+        try:
+            await dest_channel.send(
+                msg_text,
+                allowed_mentions=discord.AllowedMentions(
+                    roles=[role] if role is not None else False,
+                    users=user_mentions,
+                    everyone=False,
+                ),
+            )
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            await interaction.response.send_message(
+                f"❌ Failed to post in {dest_channel.mention}: {exc}",
+                ephemeral=True,
+            )
+            return
+
+        self.planner.record_fill_ping(guild.id, now=now)
+        if included_all_ids:
+            self.planner.record_direct_fill_pings(
+                guild.id, included_all_ids, now=now
+            )
+
+        poll_note = (
+            f" (pinged {pinged_count} from poll)" if pinged_count > 0 else ""
+        )
+        if role is None and self.config.planner_ping_role:
+            await interaction.response.send_message(
+                f"⚠️ Posted in {dest_channel.mention}{poll_note} without role ping (role @{self.config.planner_ping_role} not found).",
+                ephemeral=True,
+            )
+            return
+
+        is_component = (
+            getattr(interaction, "type", None) == discord.InteractionType.component
+        )
+        if is_component and interaction.channel_id == dest_channel.id:
+            await self.planner._ack_silent(interaction)
+        else:
+            await interaction.response.send_message(
+                f"📣 Posted in {dest_channel.mention}{poll_note}.", ephemeral=True
+            )
+
+    @pug_group.command(
+        name="fills",
+        description="Ping for fills for the current PUG queue in #pug-announcements",
+    )
+    async def cmd_fills(self, interaction: discord.Interaction) -> None:
+        await self.handle_queue_ping_for_fills(interaction)
 
     @pug_group.command(name="start", description="Open a new Highlander PUG queue")
     @app_commands.describe(

@@ -136,9 +136,8 @@ async def test_plan_embed_displays_aedt_local_time_and_rsvp_lists() -> None:
     plan.set_announced_slot(slots[2], reason="host", now=now)
 
     embed = build_plan_embed(plan, guild=guild, config=cfg, pug_channel_id=11, now=now)
-    assert embed.title == "📅 Highlander PUG"
-    # No date clutter and no separate top banner — chosen slot is highlighted in place
-    assert "Dec" not in embed.title
+    # No redundant title or separate top banner — chosen slot is highlighted in place
+    assert embed.title is None
     assert embed.description is None
 
     fields_by_name = {f.name: f.value for f in embed.fields}
@@ -443,13 +442,13 @@ async def test_cleanup_orphaned_events_and_stale_message_protection(
     ev_live.delete.assert_not_awaited()
     ev_other_user.delete.assert_not_awaited()
 
-    # Stale queue message cleanup must NEVER delete planner poll embeds (even with buttons)
+    # Stale queue message cleanup must NEVER delete planner poll embeds (even titleless with buttons)
     planner_msg = MagicMock()
     planner_msg.author.id = 999
-    planner_msg.content = ""
+    planner_msg.content = "<@&555> Highlander PUG tonight? Select times you're free"
     planner_msg.components = [MagicMock()]
     planner_embed = MagicMock()
-    planner_embed.title = "📅 Highlander PUG Planner — Tue 29 Dec"
+    planner_embed.title = None
     planner_msg.embeds = [planner_embed]
     assert is_stale_pug_message(planner_msg, 999) is False
 
@@ -663,5 +662,336 @@ async def test_confirmed_slot_toggle_updates_poll_without_waiting_on_scheduled_e
     guild.fetch_scheduled_event.assert_not_awaited()
     release_event_edit.set()
     await manager.close()
+
+
+async def test_live_event_adopts_planned_event_without_creating_duplicate(
+    tmp_path: Path,
+) -> None:
+    from datetime import timezone
+    from tf2_pug_bot.bot.events import LiveEventManager
+    from tf2_pug_bot.pug.engine import PugSession
+    from tf2_pug_bot.pug.models import Player
+
+    tz = resolve_timezone("Australia/Sydney")
+    slots = parse_time_slots("8pm", date(2026, 12, 29), tz)
+    now = slots[0] - 600  # 10m before planned slot
+
+    bot, guild, channel, poll_msg, planned_event = _make_guild_and_channel()
+    planned_event.start_time = datetime.fromtimestamp(slots[0], tz=timezone.utc)
+    planned_event.edit = AsyncMock(return_value=planned_event)
+    planned_event.start = AsyncMock(return_value=planned_event)
+
+    cfg = BotConfig(
+        team_size=2,
+        pug_channel_id=11,
+        live_event_min_players=2,
+        plans_file=tmp_path / "plans.json",
+    )
+    store = PugPlanStore(cfg.plans_file)
+    planner = PlanManager(bot, cfg, store)
+
+    plan = PugPlan.create(
+        guild_id=1,
+        channel_id=10,
+        creator_id=99,
+        slot_timestamps=slots,
+        max_players=4,
+        min_rsvps=3,
+        confident_rsvps=4,
+        now=now - 3600,
+    )
+    plan.message_id = poll_msg.id
+    plan.set_announced_slot(slots[0], reason="confident", now=now - 3600)
+    plan.scheduled_event_id = planned_event.id
+    planner._event_objects[plan.plan_id] = planned_event
+    store.save_plan(plan)
+
+    live_events = LiveEventManager(cfg)
+    session = PugSession(team_size=2)
+    session.add_player(Player(1, "A"))
+    session.add_player(Player(2, "B"))
+
+    started = await live_events.sync(
+        guild,
+        "hl-pug",
+        session,
+        adopt_event=lambda: planner.claim_planned_event_for_live(guild, now=now),
+    )
+    assert started is True
+    # Adopted & started the exact same planned event instead of creating a second one!
+    guild.create_scheduled_event.assert_not_awaited()
+    planned_event.delete.assert_not_awaited()
+    planned_event.edit.assert_awaited_once()
+    assert planned_event.edit.call_args.kwargs["name"] == "Highlander PUG (2/4)"
+    planned_event.start.assert_awaited_once()
+    assert plan.scheduled_event_id is None
+
+
+async def test_queue_plan_notice_early_start_and_shared_ping_for_fills(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tf2_pug_bot.bot.embeds import build_pug_embed
+    from tf2_pug_bot.bot.pug_cog import ChannelPugState, PugCog
+    from tf2_pug_bot.pug.engine import PugSession
+    from tf2_pug_bot.pug.history import PugHistoryStore
+    from tf2_pug_bot.pug.models import Player
+    from tf2_pug_bot.serveme.client import ServemeClient
+    from tf2_pug_bot.serveme.rcon import SourceRconClient
+
+    tz = resolve_timezone("Australia/Sydney")
+    slots = parse_time_slots("8pm, 9pm", date(2026, 12, 29), tz)
+    now = slots[0] - 900  # 15m before 8pm
+    monkeypatch.setattr("tf2_pug_bot.bot.planner_manager.time.time", lambda: now)
+    monkeypatch.setattr("tf2_pug_bot.bot.pug_cog.time.time", lambda: now)
+
+    bot, guild, ann_channel, poll_msg, _ = _make_guild_and_channel(
+        channel_id=10, pug_channel_id=11
+    )
+    pug_channel = guild.get_channel(11)
+
+    cfg = BotConfig(
+        team_size=2,
+        pug_channel_id=11,
+        announcements_channel_id=10,
+        plans_file=tmp_path / "plans.json",
+        planner_ping_role="Pugger",
+        planner_fill_ping_cooldown_minutes=15,
+    )
+    store = PugPlanStore(cfg.plans_file)
+    planner = PlanManager(bot, cfg, store)
+    cog = PugCog(
+        bot=bot,
+        config=cfg,
+        serveme=ServemeClient(api_key=""),
+        rcon=SourceRconClient(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+        planner=planner,
+    )
+
+    plan = PugPlan.create(
+        guild_id=1,
+        channel_id=10,
+        creator_id=99,
+        slot_timestamps=slots,
+        max_players=4,
+        min_rsvps=3,
+        confident_rsvps=4,
+        now=now - 3600,
+    )
+    plan.message_id = poll_msg.id
+    store.save_plan(plan)
+
+    # 1) Open poll notice renders in #pugbot queue embed
+    open_notice = planner.get_queue_plan_notice(guild.id, now=now)
+    assert open_notice is not None and "PUG time poll open" in open_notice
+    session = PugSession(team_size=2)
+    session.add_player(Player(1, "Alice"))
+    session.add_player(Player(2, "Bob"))
+    q_embed = build_pug_embed(session, plan_notice=open_notice)
+    assert open_notice in (q_embed.description or "")
+
+    # 2) Confirmed time updates the queue notice
+    plan.toggle_rsvp(1, slots[0], now=now - 100)
+    plan.toggle_rsvp(2, slots[0], now=now - 100)
+    plan.toggle_rsvp(3, slots[0], now=now - 100)
+    plan.set_announced_slot(slots[0], reason="deadline", now=now - 1000)
+    store.save_plan(plan)
+    conf_notice = planner.get_queue_plan_notice(guild.id, now=now)
+    assert conf_notice is not None and "8pm AEDT PUG confirmed" in conf_notice
+
+    # 3) Standalone queue Ping for Fills posts to #pug-announcements and shares cooldown with poll!
+    cog.channels[11] = ChannelPugState(session=session)
+    host = _make_member(201, role_names=["Pug Hosts"])
+
+    def _inter(ch, itype=discord.InteractionType.component) -> MagicMock:
+        inter = MagicMock(spec=discord.Interaction)
+        inter.user = host
+        inter.guild = guild
+        inter.channel = ch
+        inter.channel_id = ch.id
+        inter.type = itype
+        inter.response = MagicMock()
+        inter.response.send_message = AsyncMock()
+        inter.response.defer = AsyncMock()
+        return inter
+
+    inter_q = _inter(pug_channel)
+    await cog.handle_queue_ping_for_fills(inter_q, 11)
+    ann_channel.send.assert_awaited_once()
+    q_fill_msg = ann_channel.send.call_args.args[0]
+    assert "<@&555>" in q_fill_msg
+    assert "**2 more** needed in <#11> (2/4)" in q_fill_msg
+    # Players 1 & 2 are already in the queue (excluded); player 3 selected 8pm (within ±45m) -> pinged!
+    assert q_fill_msg.endswith("\n<@3>")
+    assert "<@1>" not in q_fill_msg and "<@2>" not in q_fill_msg
+    am = ann_channel.send.call_args.kwargs["allowed_mentions"]
+    assert [u.id for u in am.users] == [3]
+    assert "Posted in <#10> (pinged 1 from poll)" in inter_q.response.send_message.call_args.args[0]
+
+    # Clicking Ping for Fills on the poll immediately hits the SHARED cooldown!
+    inter_poll = _inter(ann_channel)
+    await planner.handle_call_for_fills(inter_poll, plan.plan_id)
+    assert "cooldown" in inter_poll.response.send_message.call_args.args[0].lower()
+    assert poll_msg.reply.await_count == 0
+
+    # 4) Early start marks 8pm started, suppresses reminder, keeps 9pm open
+    planner.suppress_imminent_reminders(guild.id, now=now)
+    assert plan.should_send_reminder(now=now) is False
+    await planner.on_pug_started(guild, now=now)
+    assert slots[0] in plan.started_slot_ts
+    assert plan.closed is False  # 9pm still open!
+    assert plan.announced_slot_ts is None
+    # Embed marks 8pm as started in #pugbot
+    started_embed = build_plan_embed(plan, guild=guild, config=cfg, pug_channel_id=11, now=now)
+    passed_field = next(f.value for f in started_embed.fields if f.name == "Passed")
+    assert "🎮 8pm AEDT — started in <#11>" in passed_field
+
+    # 5) Attempting /pug plan while a poll still has open slots is blocked (does not overwrite)
+    inter_dup = _inter(ann_channel, discord.InteractionType.application_command)
+    await planner.open_setup_wizard(inter_dup)
+    assert "already active" in inter_dup.response.send_message.call_args.args[0]
+    assert len(store.active_plans()) == 1
+
+    # 6) Manually deleting the poll message closes it and clears the queue notice
+    await planner.on_message_deleted(guild.id, poll_msg.id)
+    assert store.active_plans() == []
+    assert planner.get_queue_plan_notice(guild.id, now=now) is None
+
+
+async def test_queue_ping_for_fills_excludes_live_players_and_matches_auto_closed_poll(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tf2_pug_bot.bot.pug_cog import ChannelPugState, PugCog
+    from tf2_pug_bot.pug.engine import PugSession
+    from tf2_pug_bot.pug.history import PugHistoryStore
+    from tf2_pug_bot.pug.models import Player, PugPhase
+    from tf2_pug_bot.serveme.client import ServemeClient
+    from tf2_pug_bot.serveme.rcon import SourceRconClient
+
+    tz = resolve_timezone("Australia/Sydney")
+    slots = parse_time_slots("8pm", date(2026, 12, 29), tz)
+    now = slots[0] + 600  # 8:10pm (poll has auto-closed because 8pm passed, still within ±45m!)
+    monkeypatch.setattr("tf2_pug_bot.bot.planner_manager.time.time", lambda: now)
+    monkeypatch.setattr("tf2_pug_bot.bot.pug_cog.time.time", lambda: now)
+
+    bot, guild, ann_channel, poll_msg, _ = _make_guild_and_channel(
+        channel_id=10, pug_channel_id=11
+    )
+    pug_channel = guild.get_channel(11)
+    cfg = BotConfig(
+        team_size=2,
+        pug_channel_id=11,
+        announcements_channel_id=10,
+        plans_file=tmp_path / "plans.json",
+        planner_ping_role="Pugger",
+        planner_fill_match_window_minutes=45,
+    )
+    store = PugPlanStore(cfg.plans_file)
+    planner = PlanManager(bot, cfg, store)
+    cog = PugCog(
+        bot=bot,
+        config=cfg,
+        serveme=ServemeClient(api_key=""),
+        rcon=SourceRconClient(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+        planner=planner,
+    )
+
+    plan = PugPlan.create(
+        guild_id=1,
+        channel_id=10,
+        creator_id=99,
+        slot_timestamps=slots,
+        max_players=4,
+        min_rsvps=3,
+        confident_rsvps=4,
+        now=slots[0] - 3600,
+    )
+    plan.message_id = poll_msg.id
+    for uid in (10, 11, 12, 13):
+        plan.toggle_rsvp(uid, slots[0], now=slots[0] - 3600)
+    plan.add_sim_rsvps(slots[0], 1, now=slots[0] - 3600)  # -1001 Sim_1
+    store.save_plan(plan)
+
+    # Tick auto-closes poll (8pm passed) but retains it in memory for ±45m
+    await planner.run_tick(now=now)
+    assert plan.closed is True
+    assert store.active_plans() == []
+
+    # Live match has player 10; Next Queue has player 11 -> only 12, 13, and Sim_1 should be mentioned
+    live_session = PugSession(team_size=2)
+    live_session.add_player(Player(10, "InLive"))
+    live_session.phase = PugPhase.LIVE
+    cog.live_matches[11] = ChannelPugState(session=live_session)
+
+    next_session = PugSession(team_size=2, defer_ready_up=True)
+    next_session.add_player(Player(11, "InQueue"))
+    cog.channels[11] = ChannelPugState(session=next_session)
+
+    host = _make_member(201, role_names=["Pug Hosts"])
+    inter = MagicMock(spec=discord.Interaction)
+    inter.user = host
+    inter.guild = guild
+    inter.channel = pug_channel
+    inter.channel_id = 11
+    inter.type = discord.InteractionType.component
+    inter.response = MagicMock()
+    inter.response.send_message = AsyncMock()
+    inter.response.defer = AsyncMock()
+
+    await cog.handle_queue_ping_for_fills(inter, 11)
+    msg = ann_channel.send.call_args.args[0]
+    assert "**3 more** needed for next PUG in <#11> (1/4)" in msg
+    assert msg.endswith("\n<@12> <@13> **Sim_1**")
+    assert "<@10>" not in msg and "<@11>" not in msg
+    am = ann_channel.send.call_args.kwargs["allowed_mentions"]
+    assert [u.id for u in am.users] == [12, 13]
+
+    # Clicking Ping for Fills again after cooldown does NOT re-ping 12, 13, or Sim_1
+    later = now + 15 * 60 + 1
+    monkeypatch.setattr("tf2_pug_bot.bot.planner_manager.time.time", lambda: later)
+    monkeypatch.setattr("tf2_pug_bot.bot.pug_cog.time.time", lambda: later)
+    inter2 = MagicMock(spec=discord.Interaction)
+    inter2.user = host
+    inter2.guild = guild
+    inter2.channel = pug_channel
+    inter2.channel_id = 11
+    inter2.type = discord.InteractionType.component
+    inter2.response = MagicMock()
+    inter2.response.send_message = AsyncMock()
+    inter2.response.defer = AsyncMock()
+    await cog.handle_queue_ping_for_fills(inter2, 11)
+    msg2 = ann_channel.send.call_args.args[0]
+    assert msg2 == "<@&555> **3 more** needed for next PUG in <#11> (1/4)"
+    assert ann_channel.send.call_args.kwargs["allowed_mentions"].users is False
+
+    # After the ±45m window expires, auto-closed poll is pruned and no longer pings anyone
+    assert planner.get_nearby_available_players(guild.id, now=slots[0] + 46 * 60) is None
+    assert guild.id not in planner._recently_expired_plans
+
+    # Manually closed polls are NEVER retained for direct fill pings
+    plan2 = PugPlan.create(
+        guild_id=1,
+        channel_id=10,
+        creator_id=99,
+        slot_timestamps=[slots[0] + 3600],
+        now=now,
+    )
+    plan2.message_id = poll_msg.id
+    plan2.toggle_rsvp(20, slots[0] + 3600, now=now)
+    store.save_plan(plan2)
+    inter_close = MagicMock(spec=discord.Interaction)
+    inter_close.user = host
+    inter_close.guild = guild
+    inter_close.channel = ann_channel
+    inter_close.response = MagicMock()
+    inter_close.response.is_done = MagicMock(return_value=False)
+    inter_close.response.defer = AsyncMock()
+    inter_close.edit_original_response = AsyncMock()
+    await planner.handle_host_close(inter_close, plan2.plan_id)
+    assert planner.get_nearby_available_players(guild.id, now=slots[0] + 3600) is None
+
+
+
 
 

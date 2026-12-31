@@ -238,3 +238,101 @@ def test_plan_store_json_persistence_and_cooldown(tmp_path: Path) -> None:
     loaded.closed = True
     reloaded_store.save_plan(loaded)
     assert PugPlanStore(store_path).active_plans() == []
+
+
+def test_mark_slot_started_closes_when_last_and_keeps_later_slots_open(
+    tmp_path: Path,
+) -> None:
+    s1, s2 = 20_000, 23_600
+    now = 19_500  # 8m before s1 (early start!)
+    plan = PugPlan.create(
+        guild_id=1,
+        channel_id=2,
+        creator_id=99,
+        slot_timestamps=[s1, s2],
+        now=15_000,
+    )
+    plan.set_announced_slot(s1, reason="confident", now=15_000)
+
+    # Starting s1 while s2 is still in the future keeps poll open & clears announced_slot_ts
+    should_close = plan.mark_slot_started(s1, now=now)
+    assert should_close is False
+    assert s1 in plan.started_slot_ts
+    assert plan.is_slot_open(s1, now=now) is False
+    assert plan.is_slot_open(s2, now=now) is True
+    assert plan.announced_slot_ts is None
+    assert plan.reminder_sent_for_ts == s1
+    with pytest.raises(PlanError):
+        plan.toggle_rsvp(101, s1, now=now)
+
+    # Persists started_slot_ts cleanly
+    store = PugPlanStore(tmp_path / "plans.json")
+    store.save_plan(plan)
+    reloaded = PugPlanStore(tmp_path / "plans.json").get(plan.plan_id)
+    assert reloaded is not None
+    assert reloaded.started_slot_ts == [s1]
+
+    # Starting the final slot returns True (poll should close)
+    reloaded.set_announced_slot(s2, reason="host", now=23_000)
+    assert reloaded.mark_slot_started(s2, now=23_100) is True
+    assert reloaded.should_auto_close(now=23_100) is True
+
+
+def test_nearby_available_players_and_slot_time_list_formatting() -> None:
+    from tf2_pug_bot.pug.planner import format_slot_time_list
+
+    tz = resolve_timezone("Australia/Sydney")
+    slots = parse_time_slots("6pm, 7pm, 8pm, 9pm", date(2026, 12, 29), tz)
+    s6, s7, s8, s9 = slots
+
+    assert format_slot_time_list([s8], tz) == "8pm AEDT"
+    assert format_slot_time_list([s8, s9], tz) == "8pm/9pm AEDT"
+    # Across DST fallback (AEDT -> AEST), each slot retains its own abbreviation
+    dst_s1 = int(datetime(2026, 4, 5, 1, 0, tzinfo=tz).timestamp())
+    dst_s2 = dst_s1 + 2 * 3600  # 2am AEST
+    assert format_slot_time_list([dst_s1, dst_s2], tz) == "1am AEDT / 2am AEST"
+
+    plan = PugPlan.create(
+        guild_id=1,
+        channel_id=2,
+        creator_id=99,
+        slot_timestamps=slots,
+        now=s6 - 7200,
+    )
+    plan.toggle_rsvp(101, s6, now=s6 - 7200)
+    plan.toggle_rsvp(102, s7, now=s6 - 7200)
+    plan.toggle_rsvp(103, s7, now=s6 - 7200)
+    plan.toggle_rsvp(103, s8, now=s6 - 7200)
+    plan.toggle_rsvp(104, s8, now=s6 - 7200)
+    plan.toggle_rsvp(105, s9, now=s6 - 7200)
+
+    # At 7:30pm (within ±45m of 7pm and 8pm), excludes 6pm & 9pm and dedupes user 103
+    matched_slots, user_ids = plan.nearby_available_players(
+        s7 + 1800, window_minutes=45, exclude_ids={102}
+    )
+    assert matched_slots == [s7, s8]
+    assert user_ids == [103, 104]
+
+    # At 8:05pm (within ±45m of 8pm only)
+    matched_slots, user_ids = plan.nearby_available_players(
+        s8 + 300, window_minutes=45, exclude_ids={103}
+    )
+    assert matched_slots == [s8]
+    assert user_ids == [104]
+
+    # At 5:00pm (60m before 6pm) -> outside ±45m window
+    assert plan.nearby_available_players(s6 - 3600, window_minutes=45) == ([], [])
+
+    # Window 0 disables matching
+    assert plan.nearby_available_players(s8, window_minutes=0) == ([], [])
+
+    # Once directly pinged, a user is not matched again unless they actively sign up again
+    plan.record_direct_fill_pings([104])
+    assert plan.nearby_available_players(s8 + 300, window_minutes=45, exclude_ids={103}) == ([], [])
+    plan.toggle_rsvp(104, s9, now=s8 + 300)  # actively confirms availability for 9pm -> eligible again
+    assert plan.nearby_available_players(s8 + 1800, window_minutes=45, exclude_ids={103, 105}) == (
+        [s8],
+        [104],
+    )
+
+

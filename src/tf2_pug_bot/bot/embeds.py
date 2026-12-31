@@ -285,6 +285,7 @@ def build_pug_embed(
     class_emojis: Mapping[TF2Class, str] | None = None,
     map_grid_attachment: str | None = None,
     active_is_live: bool = True,
+    plan_notice: str | None = None,
 ) -> discord.Embed:
     """Build the live status embed for the current PUG phase."""
     timer = format_timer_bar(deadline_ts, total_seconds)
@@ -308,10 +309,12 @@ def build_pug_embed(
                 if active_is_live
                 else "PUG in progress — add up for the next PUG."
             )
+            if plan_notice:
+                description = f"{description}\n{plan_notice}"
             color = discord.Color.blurple()
         else:
             title = f"Highlander PUG ({len(session.players)}/{session.max_players})"
-            description = None
+            description = plan_notice or None
             color = discord.Color.blurple()
         embed = discord.Embed(
             title=title,

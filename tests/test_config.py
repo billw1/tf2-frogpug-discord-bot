@@ -149,8 +149,10 @@ fill_ping_cooldown_minutes = 10
     )
 
     monkeypatch.delenv("PLAN_CHANNEL_ID", raising=False)
+    monkeypatch.delenv("ANNOUNCEMENTS_CHANNEL_ID", raising=False)
     cfg = BotConfig.load(env_path=env_file, settings_path=settings_file)
     assert cfg.plan_channel_id == 444555666
+    assert cfg.effective_announcements_channel_id == 444555666
     assert cfg.planner_timezone == "Australia/Sydney"
     assert cfg.planner_default_slots == ("19:00", "20:00", "21:00")
     assert cfg.planner_ping_role == "Pugger"
@@ -159,3 +161,19 @@ fill_ping_cooldown_minutes = 10
     assert cfg.planner_announce_before_minutes == 45
     assert cfg.planner_reminder_before_minutes == 20
     assert cfg.planner_fill_ping_cooldown_minutes == 10
+    assert cfg.planner_fill_match_window_minutes == 45
+
+    # Explicit fill_match_window_minutes = 0 disables direct poll pings
+    win_file = tmp_path / "win.toml"
+    win_file.write_text("[planner]\nfill_match_window_minutes = 0\n", encoding="utf-8")
+    assert BotConfig.load(env_path=env_file, settings_path=win_file).planner_fill_match_window_minutes == 0
+
+    # announcements_channel_id takes precedence over legacy plan_channel_id
+    ann_file = tmp_path / "ann.toml"
+    ann_file.write_text(
+        "[discord]\nannouncements_channel_id = 777888999\nplan_channel_id = 444555666\n",
+        encoding="utf-8",
+    )
+    ann_cfg = BotConfig.load(env_path=env_file, settings_path=ann_file)
+    assert ann_cfg.announcements_channel_id == 777888999
+    assert ann_cfg.effective_announcements_channel_id == 777888999

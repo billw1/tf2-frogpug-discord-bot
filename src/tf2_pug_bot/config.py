@@ -127,6 +127,7 @@ class BotConfig:
     auto_extend_server: bool = True
 
     pug_channel_id: int | None = None
+    announcements_channel_id: int | None = None
     plan_channel_id: int | None = None
     lobby_voice_channel_id: int | None = None
     blu_voice_channel_id: int | None = None
@@ -186,6 +187,12 @@ class BotConfig:
     planner_announce_before_minutes: int = 60
     planner_reminder_before_minutes: int = 15
     planner_fill_ping_cooldown_minutes: int = 15
+    planner_fill_match_window_minutes: int = 45
+
+    @property
+    def effective_announcements_channel_id(self) -> int | None:
+        """Return `#pug-announcements` channel ID, falling back to legacy `plan_channel_id`."""
+        return self.announcements_channel_id or self.plan_channel_id
 
     @property
     def effective_planner_min_rsvps(self) -> int:
@@ -342,6 +349,12 @@ class BotConfig:
             ),
             pug_channel_id=_pick_optional_id(
                 toml_data, "discord", "pug_channel_id", "PUG_CHANNEL_ID"
+            ),
+            announcements_channel_id=_pick_optional_id(
+                toml_data,
+                "discord",
+                "announcements_channel_id",
+                "ANNOUNCEMENTS_CHANNEL_ID",
             ),
             plan_channel_id=_pick_optional_id(
                 toml_data, "discord", "plan_channel_id", "PLAN_CHANNEL_ID"
@@ -524,6 +537,16 @@ class BotConfig:
                     "fill_ping_cooldown_minutes",
                     "PLANNER_FILL_PING_COOLDOWN_MINUTES",
                     15,
+                ),
+            ),
+            planner_fill_match_window_minutes=max(
+                0,
+                _pick_int(
+                    toml_data,
+                    "planner",
+                    "fill_match_window_minutes",
+                    "PLANNER_FILL_MATCH_WINDOW_MINUTES",
+                    45,
                 ),
             ),
         )

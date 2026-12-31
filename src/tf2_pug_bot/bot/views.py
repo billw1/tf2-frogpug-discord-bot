@@ -43,6 +43,22 @@ class QueueView(discord.ui.View):
     ) -> None:
         await self.cog.handle_leave(interaction, self.channel_id)
 
+    @discord.ui.button(
+        label="Ping for Fills", style=discord.ButtonStyle.primary, emoji="📣"
+    )
+    async def ping_for_fills_button(
+        self, interaction: discord.Interaction, _: discord.ui.Button
+    ) -> None:
+        await self.cog.handle_queue_ping_for_fills(interaction, self.channel_id)
+
+    @discord.ui.button(
+        label="Plan PUG", style=discord.ButtonStyle.secondary, emoji="📅"
+    )
+    async def plan_pug_button(
+        self, interaction: discord.Interaction, _: discord.ui.Button
+    ) -> None:
+        await self.cog.planner.open_setup_wizard(interaction)
+
 
 class QueueNudgeView(discord.ui.View):
     def __init__(self, cog: PugCog, channel_id: int) -> None:

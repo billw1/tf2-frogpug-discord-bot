@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 
 import discord
@@ -87,10 +88,12 @@ class LiveEventManager:
         session: PugSession | None,
         *,
         next_queue: PugSession | None = None,
+        adopt_event: Callable[[], Awaitable[discord.ScheduledEvent | None]] | None = None,
     ) -> bool:
         """Ensure the guild's live event matches `session` (or is ended when below threshold).
 
-        Returns True when a new live ScheduledEvent was just created.
+        Returns True when a new live ScheduledEvent was started (either adopted from a
+        planned event or freshly created).
         """
         if guild is None or self.config.live_event_min_players <= 0:
             return False
@@ -137,9 +140,50 @@ class LiveEventManager:
                 logger.warning("Failed to update live Discord event: %s", exc)
                 return False
 
+        location = f"#{channel_name}"[:100]
+        if adopt_event is not None:
+            try:
+                planned = await adopt_event()
+            except Exception as exc:
+                logger.warning("Failed to claim planned Discord event: %s", exc)
+                planned = None
+            if planned is not None:
+                now_utc = datetime.now(timezone.utc)
+                planned_start = getattr(planned, "start_time", None)
+                base_start = (
+                    max(now_utc, planned_start)
+                    if isinstance(planned_start, datetime)
+                    and planned_start.tzinfo is not None
+                    else now_utc
+                )
+                adopted_end = base_start + timedelta(hours=4)
+                try:
+                    updated = await planned.edit(
+                        name=title,
+                        description="TF2 Highlander PUG in progress — join in #"
+                        + channel_name,
+                        end_time=adopted_end,
+                        location=location,
+                    )
+                    target_ev = updated or planned
+                    if target_ev.status == discord.EventStatus.scheduled:
+                        started = await target_ev.start()
+                        target_ev = started or target_ev
+                    self._events[guild.id] = target_ev
+                    self._titles[guild.id] = title
+                    return True
+                except (
+                    discord.NotFound,
+                    discord.Forbidden,
+                    discord.HTTPException,
+                ) as exc:
+                    logger.warning(
+                        "Failed to adopt planned Discord event, creating fresh live event: %s",
+                        exc,
+                    )
+
         start_time = datetime.now(timezone.utc) + timedelta(seconds=15)
         end_time = start_time + timedelta(hours=4)
-        location = f"#{channel_name}"[:100]
         try:
             event = await guild.create_scheduled_event(
                 name=title,

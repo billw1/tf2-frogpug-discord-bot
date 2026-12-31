@@ -60,6 +60,23 @@ def format_slot_button_time(timestamp: int, tz: tzinfo) -> str:
     return format_slot_canonical_time(timestamp, tz)
 
 
+def format_slot_time_list(timestamps: Sequence[int], tz: tzinfo) -> str:
+    """Format one or more slot times compactly (e.g. '8pm AEDT' or '8pm/9pm AEDT')."""
+    if not timestamps:
+        return ""
+    if len(timestamps) == 1:
+        return format_slot_canonical_time(timestamps[0], tz)
+    tz_labels = [tz_short_label(ts, tz) for ts in timestamps]
+    if len(set(tz_labels)) == 1 and tz_labels[0]:
+        suffix = f" {tz_labels[0]}"
+        compact = [
+            format_slot_canonical_time(ts, tz).removesuffix(suffix)
+            for ts in timestamps
+        ]
+        return f"{'/'.join(compact)}{suffix}"
+    return " / ".join(format_slot_canonical_time(ts, tz) for ts in timestamps)
+
+
 def format_date_heading(target_date: date) -> str:
     """Format a date cleanly across platforms (e.g. 'Tue 29 Dec')."""
     return f"{target_date.strftime('%a')} {target_date.day} {target_date.strftime('%b')}"
@@ -224,6 +241,8 @@ class PugPlan:
     announcement_message_id: int | None = None
     reminder_sent_for_ts: int | None = None
     scheduled_event_id: int | None = None
+    started_slot_ts: list[int] = field(default_factory=list)
+    fill_pinged_ids: list[int] = field(default_factory=list)
     last_fill_ping_at: int | None = None
     closed: bool = False
     created_at: int = field(default_factory=lambda: int(time.time()))
@@ -295,16 +314,28 @@ class PugPlan:
 
     def open_slots(self, now: float | None = None) -> list[PlanSlot]:
         current = time.time() if now is None else now
-        return [s for s in self.slots if s.timestamp > current]
+        return [
+            s
+            for s in self.slots
+            if s.timestamp > current and s.timestamp not in self.started_slot_ts
+        ]
 
     def passed_slots(self, now: float | None = None) -> list[PlanSlot]:
         current = time.time() if now is None else now
-        return [s for s in self.slots if s.timestamp <= current]
+        return [
+            s
+            for s in self.slots
+            if s.timestamp <= current or s.timestamp in self.started_slot_ts
+        ]
 
     def is_slot_open(self, slot_ts: int, now: float | None = None) -> bool:
         current = time.time() if now is None else now
         slot = self.get_slot(slot_ts)
-        return slot is not None and slot.timestamp > current
+        return (
+            slot is not None
+            and slot.timestamp > current
+            and slot.timestamp not in self.started_slot_ts
+        )
 
     def format_user_label(self, user_id: int) -> str:
         """Render a user mention for real Discord users or bold name for simulated users."""
@@ -323,6 +354,8 @@ class PugPlan:
         if slot is None:
             raise PlanError("Time slot not found.")
         current = time.time() if now is None else now
+        if slot.timestamp in self.started_slot_ts:
+            raise PlanError("That PUG has already started.")
         if slot.timestamp <= current:
             raise PlanError("That time slot has already passed.")
 
@@ -333,6 +366,8 @@ class PugPlan:
         slot.rsvp_ids.append(user_id)
         if user_id in self.declined_ids:
             self.declined_ids.remove(user_id)
+        if user_id in self.fill_pinged_ids:
+            self.fill_pinged_ids.remove(user_id)
         return True
 
     def toggle_any_time(self, user_id: int, now: float | None = None) -> bool:
@@ -355,6 +390,8 @@ class PugPlan:
                 slot.rsvp_ids.append(user_id)
         if user_id in self.declined_ids:
             self.declined_ids.remove(user_id)
+        if user_id in self.fill_pinged_ids:
+            self.fill_pinged_ids.remove(user_id)
         return True
 
     def clear_rsvps(self, user_id: int, now: float | None = None) -> bool:
@@ -481,22 +518,90 @@ class PugPlan:
             self.reminder_sent_for_ts = self.announced_slot_ts
 
     def should_auto_close(self, now: float | None = None) -> bool:
-        """Return True once every time slot in the poll has passed."""
+        """Return True once every time slot in the poll has passed or started."""
         if self.closed:
             return False
         current = time.time() if now is None else now
-        return all(s.timestamp <= current for s in self.slots)
+        return all(
+            s.timestamp <= current or s.timestamp in self.started_slot_ts
+            for s in self.slots
+        )
+
+    def mark_slot_started(
+        self, slot_ts: int, now: float | None = None
+    ) -> bool:
+        """Mark `slot_ts` as started in #pugbot and suppress any pending reminder.
+
+        Clears `announced_slot_ts` if later open slots remain so a later PUG can
+        still be confirmed; returns True if no open slots remain (poll should close).
+        """
+        if slot_ts not in self.started_slot_ts:
+            self.started_slot_ts.append(slot_ts)
+        if self.announced_slot_ts == slot_ts:
+            self.reminder_sent_for_ts = slot_ts
+
+        remaining_open = self.open_slots(now)
+        if remaining_open:
+            if self.announced_slot_ts == slot_ts:
+                self.announced_slot_ts = None
+                self.announced_at = None
+                self.announced_reason = None
+            return False
+        return True
 
     def fill_ping_cooldown_remaining(
         self, cooldown_minutes: int, now: float | None = None
     ) -> int:
-        """Return remaining cooldown seconds for 'Call for Fills' (0 if ready)."""
+        """Return remaining cooldown seconds for 'Ping for Fills' (0 if ready)."""
         if cooldown_minutes <= 0 or self.last_fill_ping_at is None:
             return 0
         current = time.time() if now is None else now
         elapsed = current - self.last_fill_ping_at
         remaining = cooldown_minutes * 60 - elapsed
         return max(0, int(remaining + 0.999))
+
+    def nearby_available_players(
+        self,
+        now: float | None = None,
+        *,
+        window_minutes: int = 45,
+        exclude_ids: set[int] | frozenset[int] | None = None,
+    ) -> tuple[list[int], list[int]]:
+        """Return (matching_slot_timestamps, deduped_user_ids) within ±window_minutes of `now`."""
+        if window_minutes <= 0:
+            return [], []
+        current = time.time() if now is None else now
+        window_seconds = window_minutes * 60
+        excluded = set(exclude_ids or ()) | set(self.fill_pinged_ids)
+
+        matched_slots: list[int] = []
+        seen: set[int] = set()
+        user_ids: list[int] = []
+
+        for slot in self.slots:
+            if abs(slot.timestamp - current) > window_seconds:
+                continue
+            slot_matches = [
+                uid
+                for uid in slot.rsvp_ids
+                if uid not in excluded and uid not in seen
+            ]
+            if slot_matches:
+                matched_slots.append(slot.timestamp)
+                for uid in slot_matches:
+                    seen.add(uid)
+                    user_ids.append(uid)
+
+        return matched_slots, user_ids
+
+    def record_direct_fill_pings(self, user_ids: Sequence[int]) -> None:
+        """Mark users as already directly pinged for fills so they aren't pinged twice."""
+        existing = set(self.fill_pinged_ids)
+        for uid in user_ids:
+            val = int(uid)
+            if val not in existing:
+                existing.add(val)
+                self.fill_pinged_ids.append(val)
 
     def record_fill_ping(self, now: float | None = None) -> None:
         current = time.time() if now is None else now
@@ -512,6 +617,8 @@ class PugPlan:
         if slot is None:
             raise PlanError("Time slot not found.")
         current = time.time() if now is None else now
+        if slot.timestamp in self.started_slot_ts:
+            raise PlanError("That PUG has already started.")
         if slot.timestamp <= current:
             raise PlanError("That time slot has already passed.")
 
@@ -555,6 +662,8 @@ class PugPlan:
             "announcement_message_id": self.announcement_message_id,
             "reminder_sent_for_ts": self.reminder_sent_for_ts,
             "scheduled_event_id": self.scheduled_event_id,
+            "started_slot_ts": list(self.started_slot_ts),
+            "fill_pinged_ids": list(self.fill_pinged_ids),
             "last_fill_ping_at": self.last_fill_ping_at,
             "closed": self.closed,
             "created_at": self.created_at,
@@ -570,6 +679,10 @@ class PugPlan:
         )
         raw_declined = data.get("declined_ids", [])
         declined_ids = list(dict.fromkeys(int(uid) for uid in raw_declined))
+        raw_started = data.get("started_slot_ts", [])
+        started_slot_ts = list(dict.fromkeys(int(ts) for ts in raw_started))
+        raw_fill_pinged = data.get("fill_pinged_ids", [])
+        fill_pinged_ids = list(dict.fromkeys(int(uid) for uid in raw_fill_pinged))
         return cls(
             plan_id=str(data["plan_id"]),
             guild_id=int(data["guild_id"]),
@@ -621,6 +734,8 @@ class PugPlan:
                 if data.get("scheduled_event_id") is not None
                 else None
             ),
+            started_slot_ts=started_slot_ts,
+            fill_pinged_ids=fill_pinged_ids,
             last_fill_ping_at=(
                 int(data["last_fill_ping_at"])
                 if data.get("last_fill_ping_at") is not None

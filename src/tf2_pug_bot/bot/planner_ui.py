@@ -91,7 +91,7 @@ class PlanDraft:
         config: BotConfig,
         now: float | None = None,
     ) -> PlanDraft:
-        target_ch = config.plan_channel_id or invoked_channel_id
+        target_ch = config.effective_announcements_channel_id or invoked_channel_id
         return cls(
             guild_id=guild_id,
             invoked_channel_id=invoked_channel_id,
@@ -316,7 +316,7 @@ class PlanSetupView(discord.ui.View):
         cancel_btn.callback = self._on_cancel
         self.add_item(cancel_btn)
 
-        cfg_plan_ch = manager.config.plan_channel_id
+        cfg_plan_ch = manager.config.effective_announcements_channel_id
         if (
             cfg_plan_ch is not None
             and cfg_plan_ch != draft.invoked_channel_id
@@ -351,7 +351,7 @@ class PlanSetupView(discord.ui.View):
         )
 
     async def _on_toggle_channel(self, interaction: discord.Interaction) -> None:
-        cfg_plan_ch = self.manager.config.plan_channel_id
+        cfg_plan_ch = self.manager.config.effective_announcements_channel_id
         if cfg_plan_ch is None:
             return
         if self.draft.target_channel_id == cfg_plan_ch:
@@ -377,18 +377,20 @@ def build_plan_embed(
     """Build a concise public RSVP poll embed showing AEDT + local times and RSVPs."""
     current = time.time() if now is None else now
     tz = plan.tz
-    title = f"{PLAN_EMBED_TITLE_PREFIX}{plan.title}"[:256]
 
     ann_slot = plan.announced_slot()
     description: str | None = None
 
     if plan.closed:
         color = discord.Color.dark_grey()
-        if ann_slot is not None:
+        if plan.started_slot_ts:
+            pug_txt = f" in <#{pug_channel_id}>" if pug_channel_id else ""
+            description = f"🎮 Poll closed — PUG started{pug_txt}."
+        elif ann_slot is not None:
             canon = format_slot_canonical_time(ann_slot.timestamp, tz)
             description = (
-                f"🏁 Poll closed — PUG was at <t:{ann_slot.timestamp}:t> ({canon}) "
-                f"with **{len(ann_slot.rsvp_ids)}/{plan.max_players}** signed up."
+                f"🏁 Poll closed — PUG was confirmed for <t:{ann_slot.timestamp}:t> ({canon}) "
+                f"({len(ann_slot.rsvp_ids)}/{plan.max_players} players)."
             )
         else:
             description = "🏁 Poll closed."
@@ -402,7 +404,7 @@ def build_plan_embed(
     else:
         color = discord.Color.blurple()
 
-    embed = discord.Embed(title=title, description=description, color=color)
+    embed = discord.Embed(description=description, color=color)
 
     open_slots = [] if plan.closed else plan.open_slots(current)
     passed_slots = list(plan.slots) if plan.closed else plan.passed_slots(current)
@@ -437,11 +439,15 @@ def build_plan_embed(
         embed.add_field(name=field_name[:256], value=value[:1024], inline=False)
 
     if passed_slots:
-        parts = [
-            f"~~{format_slot_canonical_time(s.timestamp, tz)}~~ ({len(s.rsvp_ids)})"
-            + (" 🟢" if s.timestamp == plan.announced_slot_ts else "")
-            for s in passed_slots
-        ]
+        parts: list[str] = []
+        for s in passed_slots:
+            canon = format_slot_canonical_time(s.timestamp, tz)
+            if s.timestamp in plan.started_slot_ts:
+                pug_txt = f" in <#{pug_channel_id}>" if pug_channel_id else ""
+                parts.append(f"🎮 {canon} — started{pug_txt} ({len(s.rsvp_ids)})")
+            else:
+                star = " 🟢" if s.timestamp == plan.announced_slot_ts else ""
+                parts.append(f"~~{canon}~~ ({len(s.rsvp_ids)}){star}")
         embed.add_field(
             name="Results" if plan.closed else "Passed",
             value=" · ".join(parts)[:1024],
@@ -511,7 +517,7 @@ class PlanPollView(discord.ui.View):
         current = time.time() if now is None else now
 
         for idx, slot in enumerate(plan.slots):
-            is_open = (not plan.closed) and (slot.timestamp > current)
+            is_open = (not plan.closed) and plan.is_slot_open(slot.timestamp, current)
             self.add_item(
                 _PlanSlotButton(
                     manager,
@@ -542,7 +548,7 @@ class PlanPollView(discord.ui.View):
             clear_btn = discord.ui.Button(
                 label="Clear",
                 style=discord.ButtonStyle.secondary,
-                emoji="✖️",
+                emoji="❌",
                 disabled=not has_open,
                 custom_id=f"pug_plan:clear:{plan.plan_id}"[:100],
                 row=util_row,
@@ -551,7 +557,10 @@ class PlanPollView(discord.ui.View):
             self.add_item(clear_btn)
 
             target_for_fills = plan.announced_slot()
-            if target_for_fills is None or target_for_fills.timestamp <= current:
+            if (
+                target_for_fills is None
+                or not plan.is_slot_open(target_for_fills.timestamp, current)
+            ):
                 target_for_fills = plan.leading_open_slot(current)
             fills_disabled = (
                 not has_open
@@ -560,7 +569,7 @@ class PlanPollView(discord.ui.View):
             )
 
             fills_btn = discord.ui.Button(
-                label="Call for Fills",
+                label="Ping for Fills",
                 style=discord.ButtonStyle.primary,
                 emoji="📣",
                 disabled=fills_disabled,
@@ -605,22 +614,30 @@ class _HostTargetSelect(discord.ui.Select):
         options: list[discord.SelectOption] = []
         for slot in open_slots[:24]:
             canon = format_slot_canonical_time(slot.timestamp, plan.tz)
+            count = len(slot.rsvp_ids)
+            if count > 0:
+                noun = "player" if count == 1 else "players"
+                desc = f"Announces now, pings {count} {noun}, and creates event"
+            else:
+                desc = "Announces now and creates Scheduled Event (no pings)"
             options.append(
                 discord.SelectOption(
-                    label=f"{canon} ({len(slot.rsvp_ids)}/{plan.max_players})"[:100],
+                    label=f"Confirm {canon} ({count}/{plan.max_players})"[:100],
                     value=str(slot.timestamp),
+                    description=desc[:100],
                     default=(slot.timestamp == plan.announced_slot_ts),
                 )
             )
         if plan.announced_slot_ts is not None:
             options.append(
                 discord.SelectOption(
-                    label="Clear target time",
+                    label="Unconfirm PUG time",
                     value="clear",
+                    description="Clears confirmed time and removes Scheduled Event (no ping)",
                 )
             )
         super().__init__(
-            placeholder="Pick target PUG time...",
+            placeholder="Force-confirm a time (announces & pings immediately)...",
             min_values=1,
             max_values=1,
             options=options,
