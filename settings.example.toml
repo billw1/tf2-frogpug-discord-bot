@@ -18,6 +18,7 @@ live_event_min_players = 6
 tadpole = "Tadpole"
 experienced = "Experienced"
 pug_host = "Pug Hosts"
+captain_banned = "Captain Banned"
 class_ban_prefix = "⛔"
 
 [pug]
@@ -25,6 +26,10 @@ class_ban_prefix = "⛔"
 team_size = 9
 # "snake" (A B B A A B B A ...) or "alternating" (A B A B ...)
 draft_order = "snake"
+# true = run a Restricted vs Unrestricted mode vote after Ready-Up.
+# false (default) = skip the vote and auto-select Restricted when 1..restricted_max_tadpoles Tadpoles are in the PUG (0 or more -> Unrestricted).
+mode_vote = false
+restricted_max_tadpoles = 4
 # Soft recency decay multipliers for recently played maps (most recent first).
 # Default [0.5, 0.75] = last map 0.50x, 2 games ago 0.75x, older/unplayed 1.00x.
 map_vote_recency_weights = [0.5, 0.75]
@@ -64,12 +69,22 @@ tournament_readymode = 0
 # true = keep the server alive between PUGs and switch maps via RCON;
 # false = release the server when each PUG ends and book a fresh one each time
 reuse_server = true
+# true = automatically extend the au.serveme.tf reservation before reusing a low-time server
+# or while a live match is approaching expiry
+auto_extend_server = true
 
 [match_monitor]
 poll_interval = 30
 start_grace_seconds = 300
 end_min_players = 2
 end_consecutive_checks = 2
+# Public IP/host and UDP port for SRCDS `logaddress_add` match-start detection (0 = disabled)
+rcon_log_host = ""
+rcon_log_port = 0
+# "immediate" = move players to team VCs right after server booking
+# "log_only" = keep moving immediately, and log SRCDS match-start events for verification
+# "match_start" = wait for SRCDS match-start event (after F4 ready-up) before moving to team VCs
+vc_move_mode = "immediate"
 
 [dev]
 # dev_mode = true enables /pug sim_fill for solo testing

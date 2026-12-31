@@ -25,11 +25,14 @@ live_event_min_players = 8
 [roles]
 tadpole = "Newbie"
 experienced = "Vet"
+captain_banned = "No Cap"
 class_ban_prefix = "🚫"
 
 [pug]
 team_size = 3
 draft_order = "alternating"
+mode_vote = true
+restricted_max_tadpoles = 3
 maps = ["pl_upward_f12", "koth_product_final"]
 
 [timers]
@@ -41,6 +44,12 @@ draft_pick = 75
 [serveme]
 tournament_readymode = 1
 reuse_server = false
+auto_extend_server = false
+
+[match_monitor]
+rcon_log_host = "159.13.35.11"
+rcon_log_port = 27500
+vc_move_mode = "log_only"
 
 [dev]
 dev_mode = true
@@ -63,9 +72,12 @@ class_emoji_mode = true
     assert cfg.live_event_min_players == 8
     assert cfg.tadpole_role_name == "Newbie"
     assert cfg.experienced_role_name == "Vet"
+    assert cfg.captain_banned_role_name == "No Cap"
     assert cfg.class_ban_role_prefix == "🚫"
     assert cfg.team_size == 3
     assert cfg.draft_order == "alternating"
+    assert cfg.mode_vote is True
+    assert cfg.restricted_max_tadpoles == 3
     assert cfg.map_pool == ("pl_upward_f12", "koth_product_final")
     assert cfg.queue_expire_timeout == 3600
     assert cfg.queue_nudge_grace == 300
@@ -73,11 +85,31 @@ class_emoji_mode = true
     assert cfg.draft_pick_timeout == 75
     assert cfg.tournament_readymode == 1
     assert cfg.reuse_server is False
+    assert cfg.auto_extend_server is False
+    assert cfg.rcon_log_host == "159.13.35.11"
+    assert cfg.rcon_log_port == 27500
+    assert cfg.vc_move_mode == "log_only"
     assert cfg.dev_mode is True
     assert cfg.mock_serveme is True
     assert cfg.class_emoji_mode is True
     assert cfg.class_emoji_names["Demoman"] == "demo"
     assert cfg.class_emoji_names["Engineer"] == "engi"
+
+    default_cfg = BotConfig()
+    assert default_cfg.captain_banned_role_name == "Captain Banned"
+    assert default_cfg.mode_vote is False
+    assert default_cfg.restricted_max_tadpoles == 4
+    assert default_cfg.auto_extend_server is True
+    assert default_cfg.rcon_log_host == ""
+    assert default_cfg.rcon_log_port == 0
+    assert default_cfg.vc_move_mode == "immediate"
+
+    invalid_mode_file = tmp_path / "invalid_mode.toml"
+    invalid_mode_file.write_text(
+        '[match_monitor]\nvc_move_mode = "bogus"\n', encoding="utf-8"
+    )
+    invalid_cfg = BotConfig.load(env_path=env_file, settings_path=invalid_mode_file)
+    assert invalid_cfg.vc_move_mode == "immediate"
 
 
 def test_load_planner_settings_and_autoscaling(tmp_path: Path, monkeypatch) -> None:
@@ -127,4 +159,3 @@ fill_ping_cooldown_minutes = 10
     assert cfg.planner_announce_before_minutes == 45
     assert cfg.planner_reminder_before_minutes == 20
     assert cfg.planner_fill_ping_cooldown_minutes == 10
-

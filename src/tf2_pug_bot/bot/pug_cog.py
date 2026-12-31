@@ -8,6 +8,7 @@ import logging
 import random
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 
 import discord
 from discord import app_commands
@@ -51,7 +52,16 @@ from tf2_pug_bot.pug.models import (
     TF2Class,
     parse_class_ban_role,
 )
-from tf2_pug_bot.serveme.client import ServemeAPIError, ServemeClient
+from tf2_pug_bot.serveme.client import (
+    ServemeAPIError,
+    ServemeClient,
+    remaining_minutes,
+)
+from tf2_pug_bot.serveme.log_listener import (
+    SrcdsLogListener,
+    classify_match_start_event,
+    is_diagnostic_log_event,
+)
 from tf2_pug_bot.serveme.logstf import LogsTfClient
 from tf2_pug_bot.serveme.rcon import RconError, SourceRconClient
 
@@ -83,7 +93,7 @@ _ACTIVE_EMBED_PREFIXES: tuple[str, ...] = (
 _PING_PREFIXES: tuple[str, ...] = ("🔔", "👑", "⏱️", "🔵", "🔴", "Still in queue?")
 
 _PUG_TARGET_CHOICES: list[app_commands.Choice[str]] = [
-    app_commands.Choice(name="Live Match", value="live"),
+    app_commands.Choice(name="Current PUG", value="live"),
     app_commands.Choice(name="Next Queue", value="queue"),
 ]
 
@@ -135,17 +145,21 @@ def member_to_player(member: discord.Member, config: BotConfig) -> Player:
     """Convert a Discord guild member and their roles into a PUG Player."""
     is_tadpole = False
     is_experienced = False
+    is_captain_banned = False
     banned: set[TF2Class] = set()
 
-    tadpole_target = config.tadpole_role_name.lower()
-    experienced_target = config.experienced_role_name.lower()
+    tadpole_target = config.tadpole_role_name.strip().lower()
+    experienced_target = config.experienced_role_name.strip().lower()
+    captain_banned_target = config.captain_banned_role_name.strip().lower()
 
     for role in member.roles:
         role_lower = role.name.strip().lower()
-        if role_lower == tadpole_target:
+        if tadpole_target and role_lower == tadpole_target:
             is_tadpole = True
-        elif role_lower == experienced_target:
+        if experienced_target and role_lower == experienced_target:
             is_experienced = True
+        if captain_banned_target and role_lower == captain_banned_target:
+            is_captain_banned = True
         ban_cls = parse_class_ban_role(role.name, config.class_ban_role_prefix)
         if ban_cls is not None:
             banned.add(ban_cls)
@@ -156,6 +170,7 @@ def member_to_player(member: discord.Member, config: BotConfig) -> Player:
         is_tadpole=is_tadpole,
         is_experienced=is_experienced,
         banned_classes=frozenset(banned),
+        is_captain_banned=is_captain_banned,
     )
 
 
@@ -226,6 +241,7 @@ class PugCog(commands.Cog):
         history: PugHistoryStore,
         logstf: LogsTfClient | None = None,
         planner: PlanManager | None = None,
+        log_listener: SrcdsLogListener | None = None,
     ) -> None:
         self.bot = bot
         self.config = config
@@ -236,6 +252,17 @@ class PugCog(commands.Cog):
         self.planner = planner or PlanManager(
             bot, config, PugPlanStore(config.plans_file)
         )
+        if log_listener is not None:
+            self.log_listener: SrcdsLogListener | None = log_listener
+        elif (
+            config.rcon_log_host
+            and config.rcon_log_port > 0
+            and config.vc_move_mode in {"log_only", "match_start"}
+        ):
+            self.log_listener = SrcdsLogListener(port=config.rcon_log_port)
+        else:
+            self.log_listener = None
+        self._live_monitor_initial_delay: float = 15.0
         self.map_thumbnails = MapThumbnailStore(
             thumbnails_dir=config.map_thumbnails_dir,
             cache_dir=config.map_thumbnail_cache_dir,
@@ -256,6 +283,10 @@ class PugCog(commands.Cog):
         self._map_vote_refresh_interval: float = 1.75
         self._presence_min_interval: float = 5.0
         self._error_notice_cooldown: float = 4.0
+        self._reuse_extend_threshold_minutes: int = 60
+        self._reuse_min_minutes: int = 45
+        self._live_extend_threshold_minutes: int = 25
+        self._extend_retry_cooldown: float = 300.0
         self._error_notice_timestamps: dict[tuple[int, int, str], float] = {}
         self._presence_tasks: dict[int, asyncio.Task[None]] = {}
         self._presence_dirty: dict[int, bool] = {}
@@ -264,6 +295,10 @@ class PugCog(commands.Cog):
         self._presence_last_sync: dict[int, float] = {}
         self._presence_channels: dict[int, discord.TextChannel] = {}
         self._presence_fallbacks: dict[int, PugSession | None] = {}
+
+    def _active_pug_is_live(self, channel_id: int) -> bool:
+        active = self.live_matches.get(channel_id)
+        return active is not None and active.session.phase == PugPhase.LIVE
 
     def _channel_presence_sessions(
         self,
@@ -274,7 +309,7 @@ class PugCog(commands.Cog):
         """Return (primary_session, next_queue_session) for VC status & Scheduled Events."""
         live = self.live_matches.get(channel_id)
         queue = self.channels.get(channel_id)
-        if live is not None and live.session.phase == PugPhase.LIVE:
+        if live is not None and live.session.phase != PugPhase.CANCELLED:
             next_q = (
                 queue.session
                 if queue is not None and queue.session.phase == PugPhase.QUEUE
@@ -462,7 +497,14 @@ class PugCog(commands.Cog):
         if before.roles == after.roles and before.display_name == after.display_name:
             return
         updated = member_to_player(after, self.config)
-        for channel_id, state in list(self.channels.items()):
+        seen: set[int] = set()
+        for channel_id, state in [
+            *list(self.channels.items()),
+            *list(self.live_matches.items()),
+        ]:
+            if id(state) in seen:
+                continue
+            seen.add(id(state))
             if after.id not in state.session.players:
                 continue
             if state.session.phase in (PugPhase.LIVE, PugPhase.CANCELLED):
@@ -506,6 +548,8 @@ class PugCog(commands.Cog):
                 await set_lobby_vc_status(vc.guild, self.config, None)
         await self.planner.close()
         await self.live_events.end_all()
+        if self.log_listener is not None:
+            self.log_listener.close()
         await self.serveme.close()
         await self.logstf.close()
 
@@ -749,17 +793,25 @@ class PugCog(commands.Cog):
             except discord.HTTPException as exc:
                 logger.warning("Failed to send ping message: %s", exc)
 
+    @staticmethod
+    def _format_auto_mode_note(session: PugSession) -> str:
+        tads = session.tadpole_count()
+        noun = "Tadpole" if tads == 1 else "Tadpoles"
+        return f"Auto-mode: {session.mode.value.title()} ({tads} {noun})"
+
     async def open_new_queue(
         self,
         channel: discord.TextChannel,
         *,
         allow_tadpole_demo_sniper: bool = False,
+        mode_vote_enabled: bool | None = None,
         defer_ready_up: bool = False,
         status_note: str | None = None,
+        reuse_message: discord.Message | None = None,
     ) -> ChannelPugState:
         """Create and post a fresh QUEUE session in the channel."""
         prev_state = self.channels.get(channel.id)
-        if prev_state is not None:
+        if prev_state is not None and prev_state is not self.live_matches.get(channel.id):
             self._cancel_tasks(prev_state)
             await self._clear_ping(prev_state)
 
@@ -775,6 +827,11 @@ class PugCog(commands.Cog):
             if isinstance(raw_recent_maps, (list, tuple))
             else ()
         )
+        effective_mode_vote = (
+            self.config.mode_vote
+            if mode_vote_enabled is None
+            else mode_vote_enabled
+        )
         session = PugSession(
             team_size=self.config.team_size,
             draft_order=draft_order,
@@ -783,6 +840,8 @@ class PugCog(commands.Cog):
             recent_maps=recent_maps,
             map_vote_recency_weights=self.config.map_vote_recency_weights,
             allow_tadpole_demo_sniper=allow_tadpole_demo_sniper,
+            mode_vote_enabled=effective_mode_vote,
+            restricted_max_tadpoles=self.config.restricted_max_tadpoles,
             defer_ready_up=defer_ready_up,
         )
         state = ChannelPugState(session=session)
@@ -794,17 +853,82 @@ class PugCog(commands.Cog):
             status_note=status_note,
             dm_connect=self.config.dm_connect,
             class_emojis=class_emojis,
+            active_is_live=self._active_pug_is_live(channel.id),
         )
         view = build_view_for_phase(
             self, channel.id, session, class_emojis=class_emojis
         )
         state.view_phase = session.phase
         state.current_view = view
-        state.message = await channel.send(embed=embed, view=view)
+        if reuse_message is not None:
+            try:
+                await reuse_message.edit(content=None, embed=embed, view=view)
+                state.message = reuse_message
+            except discord.HTTPException as exc:
+                logger.warning(
+                    "Failed to reuse queue message for Next Queue, sending new one: %s",
+                    exc,
+                )
+                state.message = await channel.send(embed=embed, view=view)
+        else:
+            state.message = await channel.send(embed=embed, view=view)
         state.last_edit_monotonic = time.monotonic()
         self._schedule_presence_sync(channel, fallback_session=session, urgent=True)
         self._schedule_queue_expiry(channel, state)
         return state
+
+    async def _promote_to_ready_up_and_open_next_queue(
+        self,
+        channel: discord.TextChannel,
+        state: ChannelPugState,
+        plan: _PhaseIOPlan,
+    ) -> None:
+        """Move `state` (READY_UP) to `live_matches`, open held Next Queue above it, then post Ready-Up below."""
+        reusable_msg: discord.Message | None = None
+        should_open_next = False
+        async with state.lock:
+            if state.session.phase != PugPhase.READY_UP or state.phase_seq != plan.phase_seq:
+                return
+            if self.channels.get(channel.id) is state:
+                self.channels.pop(channel.id, None)
+            self.live_matches[channel.id] = state
+            if channel.id not in self.channels:
+                should_open_next = True
+                if state.message is not None and not state.message_is_v2:
+                    reusable_msg = state.message
+                    state.message = None
+                    state.message_has_attachments = False
+                    state.v2_grid_filenames.clear()
+                    state.result_banner_attached = False
+                    state.view_phase = None
+                    state.current_view = None
+
+        if should_open_next:
+            async with state.io_lock:
+                await self._clear_ping(state)
+            await self.open_new_queue(
+                channel,
+                defer_ready_up=True,
+                reuse_message=reusable_msg,
+            )
+
+        await self._apply_phase_io(channel, state, plan)
+
+    async def _reposition_queue_to_bottom(
+        self, channel: discord.TextChannel, queue_state: ChannelPugState
+    ) -> None:
+        """Delete the Next Queue message above the PUG and repost it at the bottom below LIVE."""
+        async with queue_state.io_lock:
+            if queue_state.session.phase != PugPhase.QUEUE:
+                return
+            await self._delete_message_safely(queue_state)
+            queue_state.view_phase = None
+            queue_state.current_view = None
+            await self._refresh_message_unlocked(
+                channel, queue_state, urgent_presence=True
+            )
+            if queue_state.queue_nudge_deadlines:
+                await self._sync_nudge_message(channel, queue_state)
 
     async def _build_map_grid_files(
         self, session: PugSession
@@ -1002,6 +1126,7 @@ class PugCog(commands.Cog):
             dm_connect=self.config.dm_connect,
             class_emojis=class_emojis,
             map_grid_attachment=grid_filename,
+            active_is_live=self._active_pug_is_live(channel.id),
         )
         # Timer-only updates edit just the embed so open dropdowns/buttons are never disturbed
         if keep_view and state.message is not None:
@@ -1855,6 +1980,84 @@ class PugCog(commands.Cog):
     # Timer Callbacks
     # ------------------------------------------------------------------
 
+    async def _finalize_ready_up_revert_locked(
+        self,
+        channel: discord.TextChannel,
+        state: ChannelPugState,
+        *,
+        base_note: str | None,
+    ) -> tuple[_PhaseIOPlan, ChannelPugState | None, bool, bool]:
+        """Backfill from Next Queue (FIFO) after Ready-Up reverts to QUEUE.
+
+        Caller must hold `state.lock`. Returns `(plan, next_q, collapse_next_q, refresh_next_q)`.
+        """
+        next_q = self.channels.get(channel.id)
+        collapse_next_q = False
+        refresh_next_q = False
+        status_note = base_note
+
+        if (
+            next_q is not None
+            and next_q is not state
+            and next_q.session.phase == PugPhase.QUEUE
+        ):
+            async with next_q.lock:
+                backfilled: list[Player] = []
+                for uid in list(next_q.session.players.keys()):
+                    if state.session.phase != PugPhase.QUEUE:
+                        break
+                    if uid in state.session.players:
+                        continue
+                    player = next_q.session.players.pop(uid)
+                    next_q.queue_last_active.pop(uid, None)
+                    next_q.queue_nudge_deadlines.pop(uid, None)
+                    state.session.add_player(player)
+                    backfilled.append(player)
+
+                if backfilled:
+                    bf_names = ", ".join(p.display_name for p in backfilled)
+                    bf_note = f"Backfilled: {bf_names}"
+                    status_note = f"{base_note} • {bf_note}" if base_note else bf_note
+
+                if state.session.phase == PugPhase.READY_UP:
+                    refresh_next_q = True
+                else:
+                    self._cancel_tasks(next_q)
+                    next_q.session.phase = PugPhase.CANCELLED
+                    next_q.phase_seq += 1
+                    if self.live_matches.get(channel.id) is state:
+                        self.live_matches.pop(channel.id, None)
+                    self.channels[channel.id] = state
+                    collapse_next_q = True
+        else:
+            if self.live_matches.get(channel.id) is state:
+                self.live_matches.pop(channel.id, None)
+                self.channels[channel.id] = state
+            next_q = None
+
+        plan = self._prepare_phase_locked(channel, state, status_note=status_note)
+        return plan, next_q, collapse_next_q, refresh_next_q
+
+    async def _apply_ready_up_revert_io(
+        self,
+        channel: discord.TextChannel,
+        state: ChannelPugState,
+        plan: _PhaseIOPlan,
+        next_q: ChannelPugState | None,
+        collapse_next_q: bool,
+        refresh_next_q: bool,
+    ) -> None:
+        if collapse_next_q and next_q is not None:
+            async with next_q.io_lock:
+                await self._clear_ping(next_q)
+                await self._delete_message_safely(next_q)
+        elif refresh_next_q and next_q is not None:
+            await self._refresh_message(channel, next_q)
+            if next_q.ping_message is not None or next_q.stale_ping_messages:
+                async with next_q.io_lock:
+                    await self._sync_nudge_message(channel, next_q)
+        await self._apply_phase_io(channel, state, plan)
+
     async def _on_ready_timeout(
         self, channel: discord.TextChannel, state: ChannelPugState
     ) -> None:
@@ -1863,12 +2066,16 @@ class PugCog(commands.Cog):
                 return
             dropped = state.session.resolve_ready_timeout()
             names = ", ".join(p.display_name for p in dropped)
-            plan = self._prepare_phase_locked(
-                channel,
-                state,
-                status_note=f"Dropped: {names}" if names else None,
+            plan, next_q, collapse_next_q, refresh_next_q = (
+                await self._finalize_ready_up_revert_locked(
+                    channel,
+                    state,
+                    base_note=f"Dropped: {names}" if names else None,
+                )
             )
-        await self._apply_phase_io(channel, state, plan)
+        await self._apply_ready_up_revert_io(
+            channel, state, plan, next_q, collapse_next_q, refresh_next_q
+        )
 
     async def _on_mode_vote_timeout(
         self, channel: discord.TextChannel, state: ChannelPugState
@@ -1923,6 +2130,33 @@ class PugCog(commands.Cog):
     # Server Booking, RCON Reuse, DM Distribution & Match-End Monitor
     # ------------------------------------------------------------------
 
+    async def _try_extend_server(
+        self,
+        server: ServerInfo,
+        *,
+        current_ends_at: datetime | None = None,
+    ) -> tuple[bool, datetime | None, str | None]:
+        """Attempt to extend an active serveme.tf reservation.
+
+        Returns `(extended, latest_ends_at, error_message)`.
+        """
+        prev_ends_at = current_ends_at or server.ends_at
+        try:
+            new_ends_at = await self.serveme.extend_reservation(server.reservation_id)
+        except ServemeAPIError as exc:
+            return False, prev_ends_at, str(exc)
+
+        if new_ends_at is None:
+            _, new_ends_at = await self.serveme.check_reservation(server.reservation_id)
+
+        if new_ends_at is not None and (
+            prev_ends_at is None or new_ends_at > prev_ends_at
+        ):
+            server.ends_at = new_ends_at
+            return True, new_ends_at, None
+
+        return False, new_ends_at or prev_ends_at, "Reservation end time did not increase."
+
     async def _book_and_go_live(
         self, channel: discord.TextChannel, state: ChannelPugState
     ) -> None:
@@ -1961,22 +2195,65 @@ class PugCog(commands.Cog):
 
         # 1. Try reusing an existing active server via Source RCON (when enabled)
         if server is None and existing is not None:
-            is_active = await self.serveme.is_reservation_active(
+            running, ends_at = await self.serveme.check_reservation(
                 existing.reservation_id
             )
-            if is_active:
-                try:
-                    await self.rcon.configure_for_map(
-                        existing, winning_map, config_keyword
+            if running:
+                if ends_at is not None:
+                    existing.ends_at = ends_at
+                rem = remaining_minutes(existing.ends_at)
+                if (
+                    self.config.auto_extend_server
+                    and rem is not None
+                    and rem < self._reuse_extend_threshold_minutes
+                ):
+                    extended, new_ends_at, err = await self._try_extend_server(
+                        existing, current_ends_at=existing.ends_at
                     )
-                    server = existing
-                    reused = True
-                except RconError as exc:
-                    logger.warning(
-                        "RCON reuse failed for reservation %s, booking fresh: %s",
+                    if extended and new_ends_at is not None:
+                        rem = remaining_minutes(new_ends_at)
+                        logger.info(
+                            "Extended reservation %s (%s) before reuse until %s",
+                            existing.reservation_id,
+                            existing.server_name,
+                            new_ends_at.isoformat(),
+                        )
+                    elif err:
+                        logger.warning(
+                            "Could not extend reservation %s (%s) before reuse: %s",
+                            existing.reservation_id,
+                            existing.server_name,
+                            err,
+                        )
+
+                if rem is None or rem >= self._reuse_min_minutes:
+                    try:
+                        await self.rcon.configure_for_map(
+                            existing, winning_map, config_keyword
+                        )
+                        server = existing
+                        reused = True
+                    except RconError as exc:
+                        logger.warning(
+                            "RCON reuse failed for reservation %s, booking fresh: %s",
+                            existing.reservation_id,
+                            exc,
+                        )
+                else:
+                    logger.info(
+                        "Reservation %s (%s) only has %.1f min left and could not be extended; booking fresh.",
                         existing.reservation_id,
-                        exc,
+                        existing.server_name,
+                        rem,
                     )
+                    try:
+                        await self.serveme.end_reservation(existing.reservation_id)
+                    except ServemeAPIError as exc:
+                        logger.warning(
+                            "Failed to end expiring reservation %s before rebooking: %s",
+                            existing.reservation_id,
+                            exc,
+                        )
             if server is None:
                 self.active_servers.pop(channel.id, None)
 
@@ -2046,10 +2323,19 @@ class PugCog(commands.Cog):
             )
             await self._set_ping(channel, state, live_ping)
 
-        # 3. Move players in Lobby VC -> BLU / RED VCs
-        moved = await move_teams_to_vc(channel.guild, state.session, self.config)
-        if moved:
-            logger.info("Moved %d players into BLU/RED VCs", moved)
+        # 3. Move players in Lobby VC -> BLU / RED VCs (or defer until SRCDS match start)
+        if (
+            self.config.vc_move_mode == "match_start"
+            and self._uses_rcon_log_stream()
+        ):
+            logger.info(
+                "Deferring BLU/RED VC move until SRCDS match start (map=%s)",
+                winning_map,
+            )
+        else:
+            moved = await move_teams_to_vc(channel.guild, state.session, self.config)
+            if moved:
+                logger.info("Moved %d players into BLU/RED VCs", moved)
 
         # 4. Optionally DM connect string to all participants
         if self.config.dm_connect:
@@ -2063,9 +2349,13 @@ class PugCog(commands.Cog):
                     delete_after=60,
                 )
 
-        # 5. Open a held Next Queue right below the live match so non-playing users can add up
-        if channel.id in self.live_matches and channel.id not in self.channels:
-            await self.open_new_queue(channel, defer_ready_up=True)
+        # 5. Reposition existing held Next Queue to the bottom below LIVE (or open a fresh one)
+        if channel.id in self.live_matches:
+            queue_state = self.channels.get(channel.id)
+            if queue_state is not None and queue_state.session.phase == PugPhase.QUEUE:
+                await self._reposition_queue_to_bottom(channel, queue_state)
+            elif channel.id not in self.channels:
+                await self.open_new_queue(channel, defer_ready_up=True)
 
     async def _dm_connect_strings(
         self, guild: discord.Guild, session: PugSession, server: ServerInfo
@@ -2131,9 +2421,12 @@ class PugCog(commands.Cog):
                             acted = True
 
                 elif session.phase == PugPhase.CAPTAIN_VOLUNTEER:
-                    # One non-Tadpole sim player volunteers, leaving the second slot open for you
+                    # One eligible non-Tadpole sim player volunteers, leaving the second slot open for you
                     eligible_sim = [
-                        uid for uid in sim_ids if not session.players[uid].is_tadpole
+                        uid
+                        for uid in sim_ids
+                        if not session.players[uid].is_tadpole
+                        and not session.players[uid].is_captain_banned
                     ]
                     if eligible_sim and not any(
                         uid < 0 for uid in session.captain_volunteers
@@ -2227,7 +2520,15 @@ class PugCog(commands.Cog):
                     or session.pending_class_picks != prev_pending
                     or session.draft_picks_made != prev_picks
                 ):
-                    plan = self._prepare_phase_locked(channel, state)
+                    auto_note = (
+                        self._format_auto_mode_note(session)
+                        if prev_phase == PugPhase.READY_UP
+                        and session.phase == PugPhase.CAPTAIN_VOLUNTEER
+                        else None
+                    )
+                    plan = self._prepare_phase_locked(
+                        channel, state, status_note=auto_note
+                    )
 
             if plan is not None:
                 await self._apply_phase_io(channel, state, plan)
@@ -2237,6 +2538,16 @@ class PugCog(commands.Cog):
             return
         except Exception:
             logger.exception("Simulation driver error in channel %s", channel.id)
+
+    def _uses_rcon_log_stream(self) -> bool:
+        """Return True if SRCDS UDP log streaming is enabled and configured."""
+        return (
+            not self.config.mock_serveme
+            and self.log_listener is not None
+            and bool(self.config.rcon_log_host)
+            and self.config.rcon_log_port > 0
+            and self.config.vc_move_mode in {"log_only", "match_start"}
+        )
 
     async def _monitor_live_match(
         self,
@@ -2248,7 +2559,52 @@ class PugCog(commands.Cog):
         winning_map: str,
         config_keyword: str | None = None,
     ) -> None:
-        """Detect match completion via logs.tf (primary), serveme.tf, and RCON status."""
+        """Detect match start (UDP logs) and match completion via logs.tf, serveme.tf, and RCON."""
+        log_stream_attached = False
+        log_stream_failed = False
+        match_start_detected = False
+        vc_moved_on_start = False
+        attached_at = 0.0
+
+        async def _on_srcds_log(message: str) -> None:
+            nonlocal match_start_detected, vc_moved_on_start
+            if state.session.phase != PugPhase.LIVE:
+                return
+            elapsed = max(0.0, time.monotonic() - attached_at)
+            if is_diagnostic_log_event(message):
+                logger.info(
+                    "SRCDS log [%s | +%.1fs]: %s",
+                    server.server_name,
+                    elapsed,
+                    message,
+                )
+            trigger = classify_match_start_event(message)
+            if trigger is None or match_start_detected:
+                return
+            match_start_detected = True
+            if self.config.vc_move_mode == "log_only":
+                logger.info(
+                    "[log_only] Match start detected on %s via %r (+%.1fs); would move teams to VC now.",
+                    server.server_name,
+                    trigger,
+                    elapsed,
+                )
+            elif self.config.vc_move_mode == "match_start" and not vc_moved_on_start:
+                vc_moved_on_start = True
+                logger.info(
+                    "Match start detected on %s via %r (+%.1fs); moving teams to VC.",
+                    server.server_name,
+                    trigger,
+                    elapsed,
+                )
+                moved = await move_teams_to_vc(
+                    channel.guild, state.session, self.config
+                )
+                if moved:
+                    logger.info(
+                        "Moved %d players into BLU/RED VCs on match start", moved
+                    )
+
         try:
             started_at = int(time.time())
             tag_applied = False
@@ -2257,9 +2613,12 @@ class PugCog(commands.Cog):
             arm_threshold = (
                 1 if self.config.dev_mode else max(2, state.session.team_size)
             )
+            last_extend_attempt: float | None = None
+            extend_warned_ends_at: datetime | None = None
 
             # Give the server ~15s to finish booting or completing changelevel
-            await asyncio.sleep(15)
+            if self._live_monitor_initial_delay > 0:
+                await asyncio.sleep(self._live_monitor_initial_delay)
 
             while state.session.phase == PugPhase.LIVE:
                 # Populate finalized Valve SDR IP/port once the server finishes booting
@@ -2291,6 +2650,68 @@ class PugCog(commands.Cog):
                             exc,
                         )
 
+                # Attach SRCDS UDP log listener once tournament setup has been applied
+                if (
+                    tag_applied
+                    and self._uses_rcon_log_stream()
+                    and not log_stream_attached
+                    and not log_stream_failed
+                    and self.log_listener is not None
+                ):
+                    try:
+                        await self.log_listener.start()
+                        secret = await self.rcon.get_logsecret(server)
+                        attached_at = time.monotonic()
+                        await self.log_listener.register(
+                            channel.id,
+                            server.host,
+                            server.port,
+                            secret=secret,
+                            on_message=_on_srcds_log,
+                        )
+                        await self.rcon.add_logaddress(
+                            server,
+                            self.config.rcon_log_host,
+                            self.config.rcon_log_port,
+                        )
+                        log_stream_attached = True
+                        logger.info(
+                            "Attached SRCDS UDP log listener on %s -> %s:%d (secret=%s, mode=%s)",
+                            server.server_name,
+                            self.config.rcon_log_host,
+                            self.config.rcon_log_port,
+                            bool(secret),
+                            self.config.vc_move_mode,
+                        )
+                    except OSError as exc:
+                        log_stream_failed = True
+                        self.log_listener.unregister(channel.id)
+                        logger.warning(
+                            "Failed to bind SRCDS UDP log listener on port %d: %s",
+                            self.config.rcon_log_port,
+                            exc,
+                        )
+                        if (
+                            self.config.vc_move_mode == "match_start"
+                            and not vc_moved_on_start
+                        ):
+                            vc_moved_on_start = True
+                            moved = await move_teams_to_vc(
+                                channel.guild, state.session, self.config
+                            )
+                            if moved:
+                                logger.info(
+                                    "Fallback: moved %d players into BLU/RED VCs",
+                                    moved,
+                                )
+                    except RconError as exc:
+                        self.log_listener.unregister(channel.id)
+                        logger.warning(
+                            "Failed to attach logaddress_add on %s: %s",
+                            server.server_name,
+                            exc,
+                        )
+
                 # Primary signal: logs.tf upload (works even if players stay on the server!)
                 if tag_applied:
                     match_log = await self.logstf.find_match_log(
@@ -2305,17 +2726,66 @@ class PugCog(commands.Cog):
                         )
                         return
 
-                # Backup signal 1: serveme.tf reservation expired/ended
-                still_active = await self.serveme.is_reservation_active(
-                    server.reservation_id, min_minutes_remaining=1
+                # Backup signal 1: serveme.tf reservation status & auto-extend
+                running, ends_at = await self.serveme.check_reservation(
+                    server.reservation_id
                 )
-                if not still_active:
+                if ends_at is not None:
+                    server.ends_at = ends_at
+                rem = remaining_minutes(server.ends_at)
+                if not running or (rem is not None and rem < 1):
                     self.active_servers.pop(channel.id, None)
                     await self.finish_live_pug(
                         channel,
                         reason="Server reservation expired.",
                     )
                     return
+
+                if (
+                    self.config.auto_extend_server
+                    and rem is not None
+                    and rem < self._live_extend_threshold_minutes
+                ):
+                    now_mono = time.monotonic()
+                    if (
+                        last_extend_attempt is None
+                        or (now_mono - last_extend_attempt)
+                        >= self._extend_retry_cooldown
+                    ):
+                        last_extend_attempt = now_mono
+                        extended, new_ends_at, err = await self._try_extend_server(
+                            server, current_ends_at=server.ends_at
+                        )
+                        if extended and new_ends_at is not None:
+                            last_extend_attempt = None
+                            extend_warned_ends_at = None
+                            logger.info(
+                                "Auto-extended live reservation %s (%s) until %s",
+                                server.reservation_id,
+                                server.server_name,
+                                new_ends_at.isoformat(),
+                            )
+                        else:
+                            logger.warning(
+                                "Failed to auto-extend live reservation %s (%s): %s",
+                                server.reservation_id,
+                                server.server_name,
+                                err,
+                            )
+                            if (
+                                server.ends_at is not None
+                                and extend_warned_ends_at != server.ends_at
+                            ):
+                                extend_warned_ends_at = server.ends_at
+                                try:
+                                    await channel.send(
+                                        f"⏱️ Could not auto-extend **{server.server_name}** — "
+                                        f"reservation ends <t:{int(server.ends_at.timestamp())}:R>."
+                                    )
+                                except discord.HTTPException as exc:
+                                    logger.warning(
+                                        "Failed to send auto-extend warning: %s", exc
+                                    )
 
                 # Backup signal 2: empty server after grace period (e.g. abandoned match)
                 if time.time() - started_at >= self.config.match_start_grace_seconds:
@@ -2344,6 +2814,22 @@ class PugCog(commands.Cog):
             return
         except Exception:
             logger.exception("Live match monitor crashed in channel %s", channel.id)
+        finally:
+            if self.log_listener is not None:
+                self.log_listener.unregister(channel.id)
+            if log_stream_attached:
+                try:
+                    await self.rcon.remove_logaddress(
+                        server,
+                        self.config.rcon_log_host,
+                        self.config.rcon_log_port,
+                    )
+                except (RconError, asyncio.CancelledError, Exception) as exc:
+                    logger.debug(
+                        "Could not remove logaddress on %s during monitor cleanup: %s",
+                        server.server_name,
+                        exc,
+                    )
 
     async def _release_or_open_next_queue(
         self,
@@ -2375,7 +2861,12 @@ class PugCog(commands.Cog):
             if new_phase is None:
                 return queue_state.session.phase
             if plan is not None:
-                await self._apply_phase_io(channel, queue_state, plan)
+                if new_phase == PugPhase.READY_UP:
+                    await self._promote_to_ready_up_and_open_next_queue(
+                        channel, queue_state, plan
+                    )
+                else:
+                    await self._apply_phase_io(channel, queue_state, plan)
             else:
                 await self._refresh_message(
                     channel,
@@ -2499,6 +2990,30 @@ class PugCog(commands.Cog):
             return None
         return interaction.channel, state
 
+    async def _require_active_state(
+        self, interaction: discord.Interaction, channel_id: int
+    ) -> tuple[discord.TextChannel, ChannelPugState] | None:
+        """Resolve the active pre-live/live PUG state for Ready-Up through Map Vote handlers."""
+        state = self.live_matches.get(channel_id)
+        if state is None or state.session.phase == PugPhase.CANCELLED:
+            candidate = self.channels.get(channel_id)
+            if (
+                candidate is not None
+                and candidate.session.phase not in (PugPhase.QUEUE, PugPhase.CANCELLED)
+            ):
+                state = candidate
+            else:
+                state = None
+        if state is None or not isinstance(interaction.channel, discord.TextChannel):
+            await self._respond_ephemeral(
+                interaction,
+                "No active PUG in this channel.",
+                channel_id=channel_id,
+                throttle_errors=True,
+            )
+            return None
+        return interaction.channel, state
+
     async def _require_live_state(
         self, interaction: discord.Interaction, channel_id: int
     ) -> tuple[discord.TextChannel, ChannelPugState] | None:
@@ -2531,12 +3046,17 @@ class PugCog(commands.Cog):
             live_state = self.live_matches.get(channel_id)
             if (
                 live_state is not None
-                and live_state.session.phase == PugPhase.LIVE
+                and live_state.session.phase != PugPhase.CANCELLED
                 and live_state.session.is_participant(interaction.user.id)
             ):
-                error_msg = (
-                    "You cannot join the next queue while you are in the live match."
-                )
+                if live_state.session.phase == PugPhase.LIVE:
+                    error_msg = (
+                        "You cannot join the next queue while you are in the live match."
+                    )
+                else:
+                    error_msg = (
+                        "You cannot join the next queue while you are in the current PUG."
+                    )
             else:
                 player = member_to_player(interaction.user, self.config)
                 try:
@@ -2562,7 +3082,12 @@ class PugCog(commands.Cog):
 
         await self._ack_silent(interaction)
         if phase_plan is not None:
-            await self._apply_phase_io(channel, state, phase_plan)
+            if phase_plan.phase == PugPhase.READY_UP:
+                await self._promote_to_ready_up_and_open_next_queue(
+                    channel, state, phase_plan
+                )
+            else:
+                await self._apply_phase_io(channel, state, phase_plan)
         else:
             await self._trigger_coalesced_refresh(channel, state)
 
@@ -2677,7 +3202,7 @@ class PugCog(commands.Cog):
     async def handle_ready(
         self, interaction: discord.Interaction, channel_id: int
     ) -> None:
-        resolved = await self._require_state(interaction, channel_id)
+        resolved = await self._require_active_state(interaction, channel_id)
         if resolved is None:
             return
         channel, state = resolved
@@ -2694,12 +3219,26 @@ class PugCog(commands.Cog):
             else:
                 try:
                     prev_phase = state.session.phase
+                    if (
+                        prev_phase == PugPhase.READY_UP
+                        and not state.session.mode_vote_enabled
+                        and len(state.session.ready_ids) + 1
+                        >= state.session.max_players
+                    ):
+                        self._refresh_session_roles(channel.guild, state.session)
                     new_phase = state.session.mark_ready(interaction.user.id)
                 except PugError as exc:
                     error_msg = str(exc)
                 else:
                     if new_phase != prev_phase:
-                        phase_plan = self._prepare_phase_locked(channel, state)
+                        auto_note = (
+                            self._format_auto_mode_note(state.session)
+                            if new_phase == PugPhase.CAPTAIN_VOLUNTEER
+                            else None
+                        )
+                        phase_plan = self._prepare_phase_locked(
+                            channel, state, status_note=auto_note
+                        )
 
         if noop:
             await self._ack_silent(interaction)
@@ -2722,23 +3261,28 @@ class PugCog(commands.Cog):
     async def handle_not_ready(
         self, interaction: discord.Interaction, channel_id: int
     ) -> None:
-        resolved = await self._require_state(interaction, channel_id)
+        resolved = await self._require_active_state(interaction, channel_id)
         if resolved is None:
             return
         channel, state = resolved
 
         error_msg: str | None = None
         phase_plan: _PhaseIOPlan | None = None
+        next_q: ChannelPugState | None = None
+        collapse_next_q = False
+        refresh_next_q = False
         async with state.lock:
             try:
                 removed = state.session.decline_ready(interaction.user.id)
             except PugError as exc:
                 error_msg = str(exc)
             else:
-                phase_plan = self._prepare_phase_locked(
-                    channel,
-                    state,
-                    status_note=f"{removed.display_name} declined ready-up.",
+                phase_plan, next_q, collapse_next_q, refresh_next_q = (
+                    await self._finalize_ready_up_revert_locked(
+                        channel,
+                        state,
+                        base_note=f"{removed.display_name} declined ready-up.",
+                    )
                 )
 
         if error_msg is not None:
@@ -2752,12 +3296,14 @@ class PugCog(commands.Cog):
 
         await self._ack_silent(interaction)
         if phase_plan is not None:
-            await self._apply_phase_io(channel, state, phase_plan)
+            await self._apply_ready_up_revert_io(
+                channel, state, phase_plan, next_q, collapse_next_q, refresh_next_q
+            )
 
     async def handle_mode_vote(
         self, interaction: discord.Interaction, channel_id: int, mode: PugMode
     ) -> None:
-        resolved = await self._require_state(interaction, channel_id)
+        resolved = await self._require_active_state(interaction, channel_id)
         if resolved is None:
             return
         channel, state = resolved
@@ -2806,7 +3352,7 @@ class PugCog(commands.Cog):
     async def handle_captain_volunteer(
         self, interaction: discord.Interaction, channel_id: int
     ) -> None:
-        resolved = await self._require_state(interaction, channel_id)
+        resolved = await self._require_active_state(interaction, channel_id)
         if resolved is None:
             return
         channel, state = resolved
@@ -2841,7 +3387,7 @@ class PugCog(commands.Cog):
     async def handle_captain_class_pick(
         self, interaction: discord.Interaction, channel_id: int, chosen: TF2Class
     ) -> None:
-        resolved = await self._require_state(interaction, channel_id)
+        resolved = await self._require_active_state(interaction, channel_id)
         if resolved is None:
             return
         channel, state = resolved
@@ -2878,7 +3424,7 @@ class PugCog(commands.Cog):
     async def handle_draft_player(
         self, interaction: discord.Interaction, channel_id: int, target_id: int
     ) -> None:
-        resolved = await self._require_state(interaction, channel_id)
+        resolved = await self._require_active_state(interaction, channel_id)
         if resolved is None:
             return
         channel, state = resolved
@@ -2914,7 +3460,7 @@ class PugCog(commands.Cog):
         *,
         team_name: str | None = None,
     ) -> None:
-        resolved = await self._require_state(interaction, channel_id)
+        resolved = await self._require_active_state(interaction, channel_id)
         if resolved is None:
             return
         channel, state = resolved
@@ -2956,7 +3502,7 @@ class PugCog(commands.Cog):
     async def handle_map_vote(
         self, interaction: discord.Interaction, channel_id: int, map_name: str
     ) -> None:
-        resolved = await self._require_state(interaction, channel_id)
+        resolved = await self._require_active_state(interaction, channel_id)
         if resolved is None:
             return
         channel, state = resolved
@@ -3109,7 +3655,10 @@ class PugCog(commands.Cog):
     ) -> tuple[str | None, ChannelPugState | None, str | None]:
         """Resolve which PUG session ('live' or 'queue') a host command operates on."""
         live_state = self.live_matches.get(channel_id)
-        has_live = live_state is not None and live_state.session.phase == PugPhase.LIVE
+        has_live = (
+            live_state is not None
+            and live_state.session.phase != PugPhase.CANCELLED
+        )
         queue_state = self.channels.get(channel_id)
         has_queue = (
             queue_state is not None
@@ -3118,20 +3667,20 @@ class PugCog(commands.Cog):
 
         if target_value == "live":
             if not has_live or live_state is None:
-                return None, None, "No live match in this channel."
+                return None, None, "No active PUG in this channel."
             return "live", live_state, None
 
         if target_value == "queue":
             if not has_queue or queue_state is None:
-                return None, None, "No active queue or draft in this channel."
+                return None, None, "No active queue in this channel."
             return "queue", queue_state, None
 
         if has_live and has_queue:
             return (
                 None,
                 None,
-                "Both a **Live Match** and a **Next Queue** are active in this channel — "
-                "please specify `target` (`Live Match` or `Next Queue`).",
+                "Both a **Current PUG** and a **Next Queue** are active in this channel — "
+                "please specify `target` (`Current PUG` or `Next Queue`).",
             )
         if has_live and live_state is not None:
             return "live", live_state, None
@@ -3194,12 +3743,14 @@ class PugCog(commands.Cog):
 
     @pug_group.command(name="start", description="Open a new Highlander PUG queue")
     @app_commands.describe(
-        allow_tadpole_demo_sniper="Host override: allow Tadpoles to pick Demoman/Sniper this PUG"
+        allow_tadpole_demo_sniper="Host override: allow Tadpoles to pick Demoman/Sniper this PUG",
+        mode_vote="Host override: enable or disable the Restricted/Unrestricted mode vote this PUG",
     )
     async def cmd_start(
         self,
         interaction: discord.Interaction,
         allow_tadpole_demo_sniper: bool = False,
+        mode_vote: bool | None = None,
     ) -> None:
         if not isinstance(interaction.channel, discord.TextChannel) or not isinstance(
             interaction.user, discord.Member
@@ -3216,25 +3767,38 @@ class PugCog(commands.Cog):
             return
         existing = self.channels.get(interaction.channel.id)
         if existing is not None and existing.session.phase != PugPhase.CANCELLED:
-            if (
-                existing.session.phase == PugPhase.QUEUE
-                and allow_tadpole_demo_sniper
-                != existing.session.allow_tadpole_demo_sniper
-            ):
+            if existing.session.phase == PugPhase.QUEUE:
+                notes: list[str] = []
                 async with existing.lock:
-                    existing.session.allow_tadpole_demo_sniper = (
+                    if (
                         allow_tadpole_demo_sniper
+                        != existing.session.allow_tadpole_demo_sniper
+                    ):
+                        existing.session.allow_tadpole_demo_sniper = (
+                            allow_tadpole_demo_sniper
+                        )
+                        notes.append(
+                            "Tadpole Demo/Sniper override enabled."
+                            if allow_tadpole_demo_sniper
+                            else "Tadpole Demo/Sniper override disabled."
+                        )
+                    if (
+                        mode_vote is not None
+                        and mode_vote != existing.session.mode_vote_enabled
+                    ):
+                        existing.session.mode_vote_enabled = mode_vote
+                        notes.append(
+                            "Mode vote enabled."
+                            if mode_vote
+                            else "Mode vote disabled (auto-mode by Tadpole count)."
+                        )
+                if notes:
+                    note = " ".join(notes)
+                    await interaction.response.send_message(f"✅ {note}", ephemeral=True)
+                    await self._trigger_coalesced_refresh(
+                        interaction.channel, existing, status_note=note, urgent=True
                     )
-                    note = (
-                        "Tadpole Demo/Sniper override enabled."
-                        if allow_tadpole_demo_sniper
-                        else "Tadpole Demo/Sniper override disabled."
-                    )
-                await interaction.response.send_message(f"✅ {note}", ephemeral=True)
-                await self._trigger_coalesced_refresh(
-                    interaction.channel, existing, status_note=note, urgent=True
-                )
-                return
+                    return
             await interaction.response.send_message(
                 "A PUG is already active in this channel.", ephemeral=True
             )
@@ -3250,6 +3814,7 @@ class PugCog(commands.Cog):
         await self.open_new_queue(
             interaction.channel,
             allow_tadpole_demo_sniper=allow_tadpole_demo_sniper,
+            mode_vote_enabled=mode_vote,
             defer_ready_up=(interaction.channel.id in self.live_matches),
         )
 
@@ -3286,26 +3851,29 @@ class PugCog(commands.Cog):
         if kind == "live":
             await interaction.response.defer(ephemeral=True)
             old_server: ServerInfo | None = None
+            was_live = False
             async with state.lock:
                 if (
                     self.live_matches.get(interaction.channel.id) is not state
-                    or state.session.phase != PugPhase.LIVE
+                    or state.session.phase == PugPhase.CANCELLED
                 ):
                     await self._respond_ephemeral(
-                        interaction, "No live match in this channel."
+                        interaction, "No active PUG in this channel."
                     )
                     return
+                was_live = state.session.phase == PugPhase.LIVE
                 self.live_matches.pop(interaction.channel.id, None)
                 self._cancel_tasks(state)
                 state.session.phase = PugPhase.CANCELLED
                 state.phase_seq += 1
-                if not self.config.reuse_server:
+                if was_live and not self.config.reuse_server:
                     old_server = self.active_servers.pop(interaction.channel.id, None)
 
             logger.info(
-                "Live PUG cancelled in #%s by %s",
+                "Current PUG cancelled in #%s by %s (was_live=%s)",
                 interaction.channel.name,
                 interaction.user.display_name,
+                was_live,
             )
 
             if old_server is not None and not self.config.mock_serveme:
@@ -3318,9 +3886,10 @@ class PugCog(commands.Cog):
                         exc,
                     )
 
-            await return_players_to_lobby(
-                interaction.channel.guild, state.session, self.config
-            )
+            if was_live:
+                await return_players_to_lobby(
+                    interaction.channel.guild, state.session, self.config
+                )
             async with state.io_lock:
                 await self._clear_ping(state)
                 if (
@@ -3336,7 +3905,11 @@ class PugCog(commands.Cog):
             server_note = (
                 "Server active (/pug end_server to release)"
                 if interaction.channel.id in self.active_servers
-                else "Previous live match cancelled."
+                else (
+                    "Previous live match cancelled."
+                    if was_live
+                    else "Previous PUG cancelled."
+                )
             )
             await self._release_or_open_next_queue(
                 interaction.channel,
@@ -3346,15 +3919,30 @@ class PugCog(commands.Cog):
                 ),
             )
             await self._respond_ephemeral(
-                interaction, "Live match cancelled (history not recorded)."
+                interaction,
+                (
+                    "Live match cancelled (history not recorded)."
+                    if was_live
+                    else "Current PUG cancelled."
+                ),
             )
             return
 
         await interaction.response.defer(ephemeral=True)
+        active_state = self.live_matches.get(interaction.channel.id)
+        keep_queue_above = (
+            interaction.channel.id in self.auto_reopen_channels
+            and active_state is not None
+            and active_state.session.phase not in (PugPhase.LIVE, PugPhase.CANCELLED)
+        )
+        reusable_msg: discord.Message | None = None
         async with state.lock:
             self._cancel_tasks(state)
             state.session.phase = PugPhase.CANCELLED
             state.phase_seq += 1
+            if keep_queue_above and state.message is not None and not state.message_is_v2:
+                reusable_msg = state.message
+                state.message = None
 
         logger.info(
             "PUG cancelled in #%s by %s",
@@ -3364,18 +3952,20 @@ class PugCog(commands.Cog):
 
         async with state.io_lock:
             await self._clear_ping(state)
-            if interaction.channel.id in self.auto_reopen_channels and state.message:
-                await self._delete_message_safely(state)
-            else:
-                await self._refresh_message_unlocked(
-                    interaction.channel, state, urgent_presence=True
-                )
+            if reusable_msg is None:
+                if interaction.channel.id in self.auto_reopen_channels and state.message:
+                    await self._delete_message_safely(state)
+                else:
+                    await self._refresh_message_unlocked(
+                        interaction.channel, state, urgent_presence=True
+                    )
 
         if interaction.channel.id in self.auto_reopen_channels:
             await self.open_new_queue(
                 interaction.channel,
                 defer_ready_up=(interaction.channel.id in self.live_matches),
                 status_note="Previous PUG cancelled.",
+                reuse_message=reusable_msg,
             )
         else:
             self._schedule_presence_sync(interaction.channel, urgent=True)
@@ -3407,8 +3997,8 @@ class PugCog(commands.Cog):
             interaction.channel,
             reason=f"Ended by {interaction.user.display_name}.",
         )
-        next_state = self.channels.get(interaction.channel.id)
-        if next_state is not None and next_state.session.phase == PugPhase.READY_UP:
+        active_state = self.live_matches.get(interaction.channel.id)
+        if active_state is not None and active_state.session.phase == PugPhase.READY_UP:
             msg = "PUG ended — full next queue is starting Ready-Up!"
         else:
             msg = "PUG ended and queue is ready."
@@ -3461,11 +4051,16 @@ class PugCog(commands.Cog):
             live_state = self.live_matches.get(interaction.channel.id)
             if (
                 live_state is not None
-                and live_state.session.phase == PugPhase.LIVE
+                and live_state.session.phase != PugPhase.CANCELLED
                 and live_state.session.is_participant(in_player.id)
             ):
+                label = (
+                    "live match"
+                    if live_state.session.phase == PugPhase.LIVE
+                    else "current PUG"
+                )
                 await interaction.response.send_message(
-                    f"{in_player.mention} is currently in the live match and cannot be subbed into the next queue.",
+                    f"{in_player.mention} is currently in the {label} and cannot be subbed into the next queue.",
                     ephemeral=True,
                 )
                 return
@@ -3590,7 +4185,7 @@ class PugCog(commands.Cog):
             )
             return
         live_state = self.live_matches.get(interaction.channel.id)
-        if live_state is not None and live_state.session.phase == PugPhase.LIVE:
+        if live_state is not None and live_state.session.phase != PugPhase.CANCELLED:
             state = live_state
         else:
             state = self.channels.get(interaction.channel.id)
@@ -3753,6 +4348,11 @@ class PugCog(commands.Cog):
             f"🤖 Added **{needed}** simulated player(s) to the queue!",
         )
         if phase_plan is not None:
-            await self._apply_phase_io(interaction.channel, state, phase_plan)
+            if phase_plan.phase == PugPhase.READY_UP:
+                await self._promote_to_ready_up_and_open_next_queue(
+                    interaction.channel, state, phase_plan
+                )
+            else:
+                await self._apply_phase_io(interaction.channel, state, phase_plan)
         else:
             await self._trigger_coalesced_refresh(interaction.channel, state)

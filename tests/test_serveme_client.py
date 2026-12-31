@@ -10,8 +10,10 @@ from aiohttp import web
 
 from tf2_pug_bot.serveme.client import (
     NoServersAvailableError,
+    ServemeAPIError,
     ServemeAuthError,
     ServemeClient,
+    remaining_minutes,
 )
 
 
@@ -266,6 +268,69 @@ async def test_refresh_sdr_info_ignores_placeholder_and_updates_when_ready() -> 
         assert await client.refresh_sdr_info(srv) is True
         assert srv.sdr_connect_string == "connect 162.254.199.22:42808; password hlpw"
         assert srv.sdr_stv_connect == "connect 162.254.199.22:42809; password tv"
+    finally:
+        await client.close()
+        await runner.cleanup()
+
+
+async def test_check_and_extend_reservation() -> None:
+    initial_end = datetime.now(timezone.utc) + timedelta(minutes=20)
+    extended_end = initial_end + timedelta(hours=1)
+    extended_ids: list[str] = []
+
+    async def handle_get(request: web.Request) -> web.Response:
+        rid = request.match_info["rid"]
+        if rid == "600":
+            return web.json_response(
+                {"reservation": {"id": 600, "ended": False, "ends_at": initial_end.isoformat()}}
+            )
+        return web.json_response(
+            {"reservation": {"id": int(rid), "ended": True, "ends_at": initial_end.isoformat()}}
+        )
+
+    async def handle_extend(request: web.Request) -> web.Response:
+        rid = request.match_info["rid"]
+        extended_ids.append(rid)
+        if rid == "600":
+            return web.json_response(
+                {"reservation": {"id": 600, "ends_at": extended_end.isoformat()}}
+            )
+        if rid == "601":
+            return web.Response(status=204)
+        return web.json_response(
+            {"reservation": {"errors": {"ends_at": ["cannot be extended"]}}},
+            status=422,
+        )
+
+    runner, base_url = await _start_mock_serveme(
+        [
+            ("GET", "/api/reservations/{rid}", handle_get),
+            ("POST", "/api/reservations/{rid}/extend", handle_extend),
+        ]
+    )
+    client = ServemeClient(api_key="test-key", base_url=base_url)
+    try:
+        running, ends_at = await client.check_reservation(600)
+        assert running is True
+        assert ends_at is not None
+        rem = remaining_minutes(ends_at)
+        assert rem is not None and 18 <= rem <= 21
+
+        new_end = await client.extend_reservation(600)
+        assert new_end is not None
+        assert new_end > ends_at
+        assert extended_ids == ["600"]
+
+        # 204 returns None cleanly
+        assert await client.extend_reservation(601) is None
+
+        # 422 raises ServemeAPIError
+        with pytest.raises(ServemeAPIError):
+            await client.extend_reservation(602)
+
+        # Ended reservation returns running=False
+        running_ended, _ = await client.check_reservation(603)
+        assert running_ended is False
     finally:
         await client.close()
         await runner.cleanup()

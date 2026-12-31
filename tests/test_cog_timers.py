@@ -652,6 +652,7 @@ async def test_live_role_sync_on_member_update_updates_queued_player() -> None:
     )
     msg = MagicMock()
     msg.edit = AsyncMock()
+    msg.delete = AsyncMock()
     state = ChannelPugState(session=session, message=msg)
     cog.channels[88] = state
 
@@ -1281,14 +1282,20 @@ async def test_live_match_next_queue_blocks_live_players_and_auto_starts_ready_u
     full_embed = build_pug_embed(queue_session)
     assert full_embed.title == "Next Highlander PUG (4/4) — Full"
 
-    # Finishing the live match updates history and immediately starts READY_UP
+    # Finishing the live match updates history, immediately starts READY_UP,
+    # and opens a fresh held Next Queue above it
     await cog.finish_live_pug(channel, reason="Match ended.")
-    assert channel.id not in cog.live_matches
+    assert cog.live_matches[channel.id] is queue_state
     assert queue_session.phase == PugPhase.READY_UP
     assert queue_session.defer_ready_up is False
     assert queue_session.prev_med_ids == frozenset({1, 2})
     assert queue_session.recent_maps == ("pl_upward_f12",)
+    next_after = cog.channels[channel.id]
+    assert next_after is not queue_state
+    assert next_after.session.phase == PugPhase.QUEUE
+    assert next_after.session.defer_ready_up is True
     cog._cancel_tasks(queue_state)
+    cog._cancel_tasks(next_after)
 
 
 async def test_finish_live_pug_preserves_partial_next_queue(tmp_path: Path) -> None:
@@ -1535,11 +1542,16 @@ async def test_cmd_cancel_and_sub_require_target_when_both_live_and_queue_exist(
         inter_c_live,
         target=app_commands.Choice(name="Live Match", value="live"),
     )
-    assert channel.id not in cog.live_matches
+    assert cog.live_matches[channel.id] is new_queue_state
     assert history.get_prev_med_ids(503) == set()
     assert history.get_recent_maps(503) == []
     assert new_queue_state.session.phase == PugPhase.READY_UP
+    next_after = cog.channels[channel.id]
+    assert next_after is not new_queue_state
+    assert next_after.session.phase == PugPhase.QUEUE
+    assert next_after.session.defer_ready_up is True
     cog._cancel_tasks(new_queue_state)
+    cog._cancel_tasks(next_after)
 
 
 async def test_vc_status_and_live_event_show_next_queue_count() -> None:
@@ -1688,14 +1700,14 @@ async def test_ready_up_18_player_spam_storm_coalesces_edits_and_never_uses_webh
     assert outsider_errors == 1
     assert outsider_defers == 19
 
-    # 18th player clicks Ready -> transitions immediately to MODE_VOTE
+    # 18th player clicks Ready -> transitions immediately to CAPTAIN_VOLUNTEER (mode_vote default off)
     edits_before_18 = pug_msg.edit.await_count
     inter_18 = _make_fake_interaction(channel, _make_fake_member(18, "Player18"))
     await cog.handle_ready(inter_18, channel.id)
-    assert session.phase == PugPhase.MODE_VOTE
+    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
     assert pug_msg.edit.await_count == edits_before_18 + 1
 
-    # Late Ready clicks after phase moved to MODE_VOTE never trigger edits or followup webhook calls
+    # Late Ready clicks after phase moved to CAPTAIN_VOLUNTEER never trigger edits or followup webhook calls
     edits_after_mode = pug_msg.edit.await_count
     late_interactions = [
         _make_fake_interaction(channel, _make_fake_member(uid, f"Player{uid}"))
@@ -1918,3 +1930,794 @@ async def test_live_discord_event_recovers_from_finished_event_403() -> None:
     session.remove_player(2)
     await mgr.sync(guild, "pugbot", session)
     assert guild.id not in mgr._events
+
+
+async def test_ready_up_opens_next_queue_above_current_pug_and_blocks_participants(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugPhase
+
+    cfg = BotConfig(team_size=2, mock_serveme=True, queue_expire_timeout=0)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 210
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 710
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+
+    sent_messages: list[MagicMock] = []
+
+    async def _fake_send(*args, **kwargs):
+        m = MagicMock(spec=discord.Message)
+        m.id = 5000 + len(sent_messages)
+        m.edit = AsyncMock()
+        m.delete = AsyncMock()
+        m._send_args = args
+        m._send_kwargs = kwargs
+        sent_messages.append(m)
+        return m
+
+    channel.send = AsyncMock(side_effect=_fake_send)
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+
+    # Open initial queue (message #0)
+    initial_state = await cog.open_new_queue(channel)
+    original_queue_msg = initial_state.message
+    assert original_queue_msg is sent_messages[0]
+
+    # 3 players join -> stays in QUEUE
+    for uid in (1, 2, 3):
+        await cog.handle_join(
+            _make_fake_interaction(channel, _make_fake_member(uid, f"P{uid}")),
+            channel.id,
+        )
+    assert initial_state.session.phase == PugPhase.QUEUE
+    assert len(sent_messages) == 1
+
+    # 4th player joins -> transitions to READY_UP, edits original message in-place
+    # as Next Queue (ABOVE), and sends a new Ready-Up message (BELOW) + ping!
+    await cog.handle_join(
+        _make_fake_interaction(channel, _make_fake_member(4, "P4")),
+        channel.id,
+    )
+
+    assert cog.live_matches[channel.id] is initial_state
+    assert initial_state.session.phase == PugPhase.READY_UP
+    next_q = cog.channels[channel.id]
+    assert next_q is not initial_state
+    assert next_q.session.phase == PugPhase.QUEUE
+    assert next_q.session.defer_ready_up is True
+
+    # Next Queue reused the older message (ABOVE); Ready-Up got a brand-new message (BELOW)
+    assert next_q.message is original_queue_msg
+    last_edit_embed = original_queue_msg.edit.await_args.kwargs["embed"]
+    assert last_edit_embed.title == "Next Highlander PUG (0/4)"
+    assert "PUG in progress" in (last_edit_embed.description or "")
+
+    assert initial_state.message is not original_queue_msg
+    assert initial_state.message is sent_messages[1]
+    assert sent_messages[1]._send_kwargs["embed"].title == "Ready Up (0/4)"
+    assert initial_state.ping_message is sent_messages[2]
+    assert "Ready up" in sent_messages[2]._send_args[0]
+
+    # Participant in READY_UP cannot join the Next Queue
+    inter_dup = _make_fake_interaction(channel, _make_fake_member(1, "P1"))
+    await cog.handle_join(inter_dup, channel.id)
+    assert 1 not in next_q.session.players
+    assert "current pug" in inter_dup.response.send_message.await_args.args[0].lower()
+
+    # Non-participant CAN join the Next Queue
+    inter_new = _make_fake_interaction(channel, _make_fake_member(10, "Waiting10"))
+    await cog.handle_join(inter_new, channel.id)
+    assert 10 in next_q.session.players
+
+    cog._cancel_tasks(initial_state)
+    cog._cancel_tasks(next_q)
+    await cog.cog_unload()
+
+
+async def test_ready_up_failure_backfills_from_next_queue_and_collapses_or_restarts(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugPhase
+
+    cfg = BotConfig(team_size=2, mock_serveme=True, queue_expire_timeout=0)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 211
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 711
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+    channel.send = AsyncMock(
+        side_effect=lambda *a, **kw: MagicMock(
+            spec=discord.Message, edit=AsyncMock(), delete=AsyncMock()
+        )
+    )
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+
+    # Case 1: Decline with 2 players waiting in Next Queue -> 1 backfills to 4/4,
+    # immediately restarts READY_UP below Next Queue, 2nd stays in Next Queue above!
+    pug_state = await cog.open_new_queue(channel)
+    for uid in (1, 2, 3, 4):
+        await cog.handle_join(
+            _make_fake_interaction(channel, _make_fake_member(uid, f"P{uid}")),
+            channel.id,
+        )
+    next_q = cog.channels[channel.id]
+    for uid in (10, 11):
+        await cog.handle_join(
+            _make_fake_interaction(channel, _make_fake_member(uid, f"Next{uid}")),
+            channel.id,
+        )
+    assert list(next_q.session.players.keys()) == [10, 11]
+
+    await cog.handle_not_ready(
+        _make_fake_interaction(channel, _make_fake_member(4, "P4")), channel.id
+    )
+    assert cog.live_matches[channel.id] is pug_state
+    assert pug_state.session.phase == PugPhase.READY_UP
+    assert set(pug_state.session.players.keys()) == {1, 2, 3, 10}
+    assert cog.channels[channel.id] is next_q
+    assert list(next_q.session.players.keys()) == [11]
+    next_q.message.delete.assert_not_awaited()
+
+    # Case 2: Ready-Up times out with 2 unready (2 & 3) and 1 player (11) in Next Queue ->
+    # 11 backfills into main queue (3/4 total), Next Queue is deleted, back to single QUEUE!
+    pug_state.session.mark_ready(1)
+    pug_state.session.mark_ready(10)
+    next_q_msg = next_q.message
+    await cog._on_ready_timeout(channel, pug_state)
+
+    assert channel.id not in cog.live_matches
+    assert cog.channels[channel.id] is pug_state
+    assert pug_state.session.phase == PugPhase.QUEUE
+    assert set(pug_state.session.players.keys()) == {1, 10, 11}
+    next_q_msg.delete.assert_awaited_once()
+
+    cog._cancel_tasks(pug_state)
+    await cog.cog_unload()
+
+
+async def test_booking_to_live_repositions_next_queue_to_bottom(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugPhase, ServerInfo
+
+    cfg = BotConfig(
+        team_size=2, dm_connect=False, mock_serveme=True, queue_expire_timeout=0
+    )
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 212
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 712
+    channel.guild.voice_channels = []
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+
+    sent_events: list[tuple[str, MagicMock]] = []
+
+    async def _fake_send(*args, **kwargs):
+        m = MagicMock(spec=discord.Message)
+        m.id = 6000 + len(sent_events)
+        m.edit = AsyncMock()
+        m.delete = AsyncMock()
+        label = args[0] if args else kwargs.get("embed").title
+        sent_events.append((label, m))
+        return m
+
+    channel.send = AsyncMock(side_effect=_fake_send)
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+
+    # Active PUG in BOOKING (in live_matches) with Next Queue already open ABOVE it
+    booking_session = PugSession(team_size=2)
+    for uid in (1, 2, 3, 4):
+        booking_session.players[uid] = Player(uid, f"P{uid}")
+    booking_session.phase = PugPhase.BOOKING
+    booking_session.selected_map = "pl_upward_f12"
+    booking_msg = MagicMock(spec=discord.Message, edit=AsyncMock(), delete=AsyncMock())
+    booking_state = ChannelPugState(session=booking_session, message=booking_msg)
+    cog.live_matches[channel.id] = booking_state
+
+    next_q_session = PugSession(team_size=2, defer_ready_up=True)
+    next_q_session.add_player(Player(10, "EarlyBird"))
+    old_next_q_msg = MagicMock(
+        spec=discord.Message, edit=AsyncMock(), delete=AsyncMock()
+    )
+    next_q_state = ChannelPugState(session=next_q_session, message=old_next_q_msg)
+    cog.channels[channel.id] = next_q_state
+
+    await cog._book_and_go_live(channel, booking_state)
+
+    assert booking_session.phase == PugPhase.LIVE
+    assert cog.live_matches[channel.id] is booking_state
+    assert cog.channels[channel.id] is next_q_state
+    # Existing Next Queue player is preserved
+    assert set(next_q_session.players.keys()) == {10}
+    # Old Next Queue message above PUG was deleted and reposted AFTER the live ping (lowest!)
+    old_next_q_msg.delete.assert_awaited_once()
+    assert len(sent_events) == 2
+    assert "Server is live" in sent_events[0][0]
+    assert sent_events[1][0] == "Next Highlander PUG (1/4)"
+    assert next_q_state.message is sent_events[1][1]
+
+    cog._cancel_tasks(booking_state)
+    cog._cancel_tasks(next_q_state)
+    await cog.cog_unload()
+
+
+async def test_cancel_during_ready_up_keeps_next_queue_above_or_promotes_it(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+    from discord import app_commands
+
+    from tf2_pug_bot.pug.models import Player, PugPhase
+
+    cfg = BotConfig(team_size=2, mock_serveme=True, queue_expire_timeout=0)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 213
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 713
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+    channel.send = AsyncMock(
+        side_effect=lambda *a, **kw: MagicMock(
+            spec=discord.Message, edit=AsyncMock(), delete=AsyncMock()
+        )
+    )
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+    cog.auto_reopen_channels.add(channel.id)
+    admin = _make_fake_member(999, "Host", is_admin=True)
+
+    pug_state = await cog.open_new_queue(channel)
+    for uid in (1, 2, 3, 4):
+        await cog.handle_join(
+            _make_fake_interaction(channel, _make_fake_member(uid, f"P{uid}")),
+            channel.id,
+        )
+    next_q = cog.channels[channel.id]
+    next_q_msg = next_q.message
+    await cog.handle_join(
+        _make_fake_interaction(channel, _make_fake_member(10, "Next10")),
+        channel.id,
+    )
+
+    # 1. Cancel Next Queue during READY_UP -> resets in-place on the SAME message (stays ABOVE!)
+    await cog.cmd_cancel.callback(
+        cog,
+        _make_fake_interaction(channel, admin),
+        target=app_commands.Choice(name="Next Queue", value="queue"),
+    )
+    reset_q = cog.channels[channel.id]
+    assert reset_q is not next_q
+    assert reset_q.message is next_q_msg
+    assert reset_q.session.defer_ready_up is True
+    assert len(reset_q.session.players) == 0
+    next_q_msg.delete.assert_not_awaited()
+
+    # 2. Someone joins reset Next Queue, then cancel Current PUG -> promotes Next Queue!
+    await cog.handle_join(
+        _make_fake_interaction(channel, _make_fake_member(20, "Next20")),
+        channel.id,
+    )
+    await cog.cmd_cancel.callback(
+        cog,
+        _make_fake_interaction(channel, admin),
+        target=app_commands.Choice(name="Current PUG", value="live"),
+    )
+    assert channel.id not in cog.live_matches
+    assert cog.channels[channel.id] is reset_q
+    assert reset_q.session.phase == PugPhase.QUEUE
+    assert reset_q.session.defer_ready_up is False
+    assert set(reset_q.session.players.keys()) == {20}
+
+    cog._cancel_tasks(reset_q)
+    await cog.cog_unload()
+
+
+async def test_ready_up_auto_mode_and_draft_ui_mode_notes(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.bot.embeds import build_pug_embed
+    from tf2_pug_bot.pug.models import Player, PugMode, PugPhase
+
+    cfg = BotConfig(team_size=3, queue_expire_timeout=0, live_event_min_players=0)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 910
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 911
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+    channel.send = AsyncMock(
+        side_effect=lambda *a, **kw: MagicMock(
+            spec=discord.Message, edit=AsyncMock(), delete=AsyncMock()
+        )
+    )
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+
+    # 3 Tadpoles -> auto-selects Restricted and skips MODE_VOTE
+    state = await cog.open_new_queue(channel)
+    session = state.session
+    assert session.mode_vote_enabled is False
+    for uid in range(1, 7):
+        session.add_player(Player(uid, f"P{uid}", is_tadpole=(uid <= 3)))
+    assert session.phase == PugPhase.READY_UP
+    for uid in range(1, 6):
+        session.mark_ready(uid)
+    await cog.handle_ready(
+        _make_fake_interaction(channel, _make_fake_member(6, "P6")), channel.id
+    )
+    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert session.mode == PugMode.RESTRICTED
+    last_embed = state.message.edit.await_args.kwargs["embed"]
+    assert "Auto-mode: Restricted (3 Tadpoles)" in (last_embed.footer.text or "")
+    assert "Tadpoles drafted first" in (last_embed.description or "")
+    assert "bans active on Tadpoles' classes" in (last_embed.description or "")
+
+    # Draft embed shows mode-effect notes for both Restricted & Unrestricted
+    session.finalize_captains()
+    cap_embed = build_pug_embed(session)
+    assert "Tadpoles drafted first" in (cap_embed.description or "")
+    assert "Tadpoles can't play Demo/Sniper" in (cap_embed.description or "")
+
+    session.phase = PugPhase.DRAFT_PLAYER_PICK
+    draft_res_embed = build_pug_embed(session)
+    assert "Tadpoles drafted first" in (draft_res_embed.description or "")
+    assert "bans active on Tadpoles' classes" in (draft_res_embed.description or "")
+
+    session.mode = PugMode.UNRESTRICTED
+    draft_unres_embed = build_pug_embed(session)
+    assert "Open draft" in (draft_unres_embed.description or "")
+    assert "No ⛔ class bans" in (draft_unres_embed.description or "")
+
+    session.allow_tadpole_demo_sniper = True
+    draft_override_embed = build_pug_embed(session)
+    assert "Demo/Sniper override on" in (draft_override_embed.description or "")
+
+    # Per-PUG override: mode_vote_enabled=True enters MODE_VOTE after ready-up
+    cog._cancel_tasks(state)
+    state_vote = await cog.open_new_queue(channel, mode_vote_enabled=True)
+    for uid in range(1, 7):
+        state_vote.session.add_player(Player(uid, f"P{uid}", is_tadpole=(uid == 1)))
+    for uid in range(1, 6):
+        state_vote.session.mark_ready(uid)
+    await cog.handle_ready(
+        _make_fake_interaction(channel, _make_fake_member(6, "P6")), channel.id
+    )
+    assert state_vote.session.phase == PugPhase.MODE_VOTE
+
+    cog._cancel_tasks(state_vote)
+    await cog.cog_unload()
+
+
+async def test_captain_banned_role_parsing_live_sync_and_volunteer_rejection(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.bot.pug_cog import member_to_player
+    from tf2_pug_bot.pug.models import Player, PugPhase
+
+    def _role(name: str):
+        r = MagicMock()
+        r.name = name
+        return r
+
+    def _member(uid: int, display_name: str, role_names: list[str], guild):
+        m = MagicMock(spec=discord.Member)
+        m.id = uid
+        m.display_name = display_name
+        m.roles = [_role(n) for n in role_names]
+        m.guild = guild
+        return m
+
+    guild = MagicMock(spec=discord.Guild)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 77
+    channel.name = "pugbot"
+    channel.guild = guild
+    guild.get_channel.return_value = channel
+    guild.emojis = []
+
+    cfg = BotConfig()
+    banned_member = _member(1, "BannedCap", ["Experienced", "captain banned"], guild)
+    parsed = member_to_player(banned_member, cfg)
+    assert parsed.is_experienced is True
+    assert parsed.is_captain_banned is True
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+    session = PugSession(team_size=2)
+    session.add_player(parsed)
+    for uid in (2, 3, 4):
+        session.add_player(Player(uid, f"P{uid}"))
+    for uid in (1, 2, 3, 4):
+        session.mark_ready(uid)
+    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
+
+    msg = MagicMock()
+    msg.edit = AsyncMock()
+    msg.delete = AsyncMock()
+    state = ChannelPugState(session=session, message=msg)
+    cog.channels[77] = state
+
+    # Clicking Volunteer as a Captain Banned player returns an ephemeral error
+    interaction = _make_fake_interaction(channel, banned_member)
+    await cog.handle_captain_volunteer(interaction, channel.id)
+    interaction.response.send_message.assert_awaited_once()
+    sent_msg = interaction.response.send_message.await_args.args[0]
+    assert "banned from captaining" in sent_msg
+    assert session.captain_volunteers == []
+
+    # Live role update: player 2 volunteers, then gets Captain Banned role -> removed from volunteers
+    session.volunteer_captain(2)
+    assert session.captain_volunteers == [2]
+    before = _member(2, "P2", [], guild)
+    after = _member(2, "P2", ["Captain Banned"], guild)
+    await cog.on_member_update(before, after)
+    assert session.players[2].is_captain_banned is True
+    assert session.captain_volunteers == []
+
+    await cog.cog_unload()
+
+
+async def test_reuse_server_auto_extends_low_time_reservation(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugPhase, ServerInfo
+
+    now = datetime.now(timezone.utc)
+    low_end = now + timedelta(minutes=30)
+    extended_end = low_end + timedelta(hours=1)
+
+    existing_srv = ServerInfo(
+        reservation_id=401,
+        server_name="AU Sydney #1",
+        ip_and_port="103.1.2.3:27015",
+        password="pw",
+        rcon="rconpw",
+        ends_at=low_end,
+    )
+
+    cfg = BotConfig(
+        team_size=2,
+        reuse_server=True,
+        auto_extend_server=True,
+        mock_serveme=False,
+        dm_connect=False,
+        queue_expire_timeout=0,
+    )
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 88
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 999
+    channel.guild.voice_channels = []
+    channel.guild.emojis = []
+    sent_msg = MagicMock(spec=discord.Message, edit=AsyncMock(), delete=AsyncMock())
+    channel.send = AsyncMock(return_value=sent_msg)
+
+    serveme = MagicMock()
+    serveme.check_reservation = AsyncMock(return_value=(True, low_end))
+    serveme.extend_reservation = AsyncMock(return_value=extended_end)
+    serveme.book_server = AsyncMock()
+    serveme.end_reservation = AsyncMock()
+    serveme.close = AsyncMock()
+
+    rcon = MagicMock()
+    rcon.configure_for_map = AsyncMock(return_value=["ok"])
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=serveme,
+        rcon=rcon,
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+    cog.active_servers[channel.id] = existing_srv
+
+    session = PugSession(team_size=2)
+    session.add_player(Player(1, "Alice"))
+    session.add_player(Player(2, "Bob"))
+    session.phase = PugPhase.BOOKING
+    session.selected_map = "koth_product_final"
+
+    state = ChannelPugState(
+        session=session,
+        message=MagicMock(spec=discord.Message, edit=AsyncMock(), delete=AsyncMock()),
+    )
+    cog.channels[channel.id] = state
+
+    await cog._book_and_go_live(channel, state)
+
+    serveme.extend_reservation.assert_awaited_once_with(401)
+    serveme.book_server.assert_not_awaited()
+    serveme.end_reservation.assert_not_awaited()
+    rcon.configure_for_map.assert_awaited_once()
+    assert state.reused_server is True
+    assert existing_srv.ends_at == extended_end
+    assert session.server is existing_srv
+
+    await cog.cog_unload()
+
+
+async def test_reuse_server_rebooks_fresh_when_low_time_cannot_extend(
+    tmp_path: Path,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugPhase, ServerInfo
+    from tf2_pug_bot.serveme.client import ServemeAPIError
+
+    now = datetime.now(timezone.utc)
+    low_end = now + timedelta(minutes=25)
+    fresh_end = now + timedelta(hours=2)
+
+    existing_srv = ServerInfo(
+        reservation_id=402,
+        server_name="AU Sydney #1",
+        ip_and_port="103.1.2.3:27015",
+        password="pw",
+        rcon="rconpw",
+        ends_at=low_end,
+    )
+    fresh_srv = ServerInfo(
+        reservation_id=403,
+        server_name="AU Melbourne #2",
+        ip_and_port="103.1.2.4:27015",
+        password="pw2",
+        rcon="rconpw2",
+        ends_at=fresh_end,
+    )
+
+    cfg = BotConfig(
+        team_size=2,
+        reuse_server=True,
+        auto_extend_server=True,
+        mock_serveme=False,
+        dm_connect=False,
+        queue_expire_timeout=0,
+    )
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 89
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 999
+    channel.guild.voice_channels = []
+    channel.guild.emojis = []
+    sent_msg = MagicMock(spec=discord.Message, edit=AsyncMock(), delete=AsyncMock())
+    channel.send = AsyncMock(return_value=sent_msg)
+
+    serveme = MagicMock()
+    serveme.check_reservation = AsyncMock(return_value=(True, low_end))
+    serveme.extend_reservation = AsyncMock(
+        side_effect=ServemeAPIError("Server already booked after this slot")
+    )
+    serveme.end_reservation = AsyncMock()
+    serveme.book_server = AsyncMock(return_value=fresh_srv)
+    serveme.close = AsyncMock()
+
+    rcon = MagicMock()
+    rcon.configure_for_map = AsyncMock()
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=serveme,
+        rcon=rcon,
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+    cog.active_servers[channel.id] = existing_srv
+
+    session = PugSession(team_size=2)
+    session.add_player(Player(1, "Alice"))
+    session.add_player(Player(2, "Bob"))
+    session.phase = PugPhase.BOOKING
+    session.selected_map = "pl_upward_f12"
+
+    state = ChannelPugState(
+        session=session,
+        message=MagicMock(spec=discord.Message, edit=AsyncMock(), delete=AsyncMock()),
+    )
+    cog.channels[channel.id] = state
+
+    await cog._book_and_go_live(channel, state)
+
+    serveme.extend_reservation.assert_awaited_once_with(402)
+    serveme.end_reservation.assert_awaited_once_with(402)
+    rcon.configure_for_map.assert_not_awaited()
+    serveme.book_server.assert_awaited_once()
+    assert state.reused_server is False
+    assert session.server is fresh_srv
+    assert cog.active_servers[channel.id] is fresh_srv
+
+    await cog.cog_unload()
+
+
+async def test_monitor_live_match_auto_extends_and_warns_once_on_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import PugPhase, ServerInfo
+    from tf2_pug_bot.serveme.client import ServemeAPIError
+
+    # Speed up asyncio.sleep inside _monitor_live_match
+    real_sleep = asyncio.sleep
+
+    async def _fast_sleep(_seconds: float) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr("tf2_pug_bot.bot.pug_cog.asyncio.sleep", _fast_sleep)
+
+    now = datetime.now(timezone.utc)
+    low_end = now + timedelta(minutes=15)
+    extended_end = low_end + timedelta(hours=1)
+
+    srv = ServerInfo(
+        reservation_id=555,
+        server_name="AU Sydney #3",
+        ip_and_port="103.1.2.5:27015",
+        password="pw",
+        rcon="rconpw",
+        ends_at=low_end,
+        sdr_ip_and_port="162.254.199.10:42808",
+    )
+
+    cfg = BotConfig(
+        team_size=2,
+        auto_extend_server=True,
+        match_poll_interval=1,
+        match_start_grace_seconds=9999,
+    )
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 90
+    channel.name = "pugbot"
+    channel.send = AsyncMock()
+
+    # Poll 1: 15 min left -> auto-extend succeeds -> ends_at updated to extended_end
+    # Poll 2: simulate later drop to 15 min left again -> auto-extend fails -> warns once
+    # Poll 3: still 15 min left within cooldown -> does NOT retry or warn again, then exit
+    poll_count = 0
+    later_low_end = now + timedelta(minutes=14)
+
+    async def _check_res(_rid: int):
+        nonlocal poll_count
+        poll_count += 1
+        if poll_count == 1:
+            return True, low_end
+        if poll_count == 2:
+            return True, later_low_end
+        state.session.phase = PugPhase.CANCELLED
+        return True, later_low_end
+
+    extend_calls = 0
+
+    async def _extend_res(_rid: int):
+        nonlocal extend_calls
+        extend_calls += 1
+        if extend_calls == 1:
+            return extended_end
+        raise ServemeAPIError("conflict with next booking")
+
+    serveme = MagicMock()
+    serveme.check_reservation = AsyncMock(side_effect=_check_res)
+    serveme.extend_reservation = AsyncMock(side_effect=_extend_res)
+    serveme.close = AsyncMock()
+
+    rcon = MagicMock()
+    rcon.set_logstf_tag = AsyncMock(return_value=["ok"])
+
+    logstf = MagicMock()
+    logstf.find_match_log = AsyncMock(return_value=None)
+    logstf.close = AsyncMock()
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=serveme,
+        rcon=rcon,
+        history=PugHistoryStore(tmp_path / "history.json"),
+        logstf=logstf,
+    )
+    cog._extend_retry_cooldown = 300.0
+
+    session = PugSession(team_size=2)
+    session.selected_map = "koth_product_final"
+    session.mark_live(srv)
+    state = ChannelPugState(session=session)
+
+    await cog._monitor_live_match(
+        channel,
+        state,
+        srv,
+        log_title="FrogPUG #555-1",
+        winning_map="koth_product_final",
+    )
+
+    assert extend_calls == 2
+    assert srv.ends_at == later_low_end
+    # Only warned once for `later_low_end` even though poll 3 saw the same `later_low_end`
+    channel.send.assert_awaited_once()
+    warn_text = channel.send.await_args.args[0]
+    assert "Could not auto-extend" in warn_text
+    assert "AU Sydney #3" in warn_text
+
+    await cog.cog_unload()

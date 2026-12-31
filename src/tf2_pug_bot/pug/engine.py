@@ -36,6 +36,8 @@ class PugSession:
     recent_maps: tuple[str, ...] = ()
     map_vote_recency_weights: tuple[float, ...] = DEFAULT_MAP_VOTE_RECENCY_WEIGHTS
     allow_tadpole_demo_sniper: bool = False
+    mode_vote_enabled: bool = False
+    restricted_max_tadpoles: int = 4
     defer_ready_up: bool = False
 
     phase: PugPhase = PugPhase.QUEUE
@@ -144,12 +146,26 @@ class PugSession:
             raise PugError("You are not in the queue.")
         del self.players[user_id]
 
+    def tadpole_count(self) -> int:
+        """Return the number of Tadpoles currently in the PUG."""
+        return sum(1 for p in self.players.values() if p.is_tadpole)
+
+    def resolve_auto_mode(self) -> PugMode:
+        """Choose mode from Tadpole count when mode voting is disabled.
+
+        1..restricted_max_tadpoles Tadpoles -> RESTRICTED; 0 or more -> UNRESTRICTED.
+        """
+        count = self.tadpole_count()
+        if 1 <= count <= self.restricted_max_tadpoles:
+            return PugMode.RESTRICTED
+        return PugMode.UNRESTRICTED
+
     # ------------------------------------------------------------------
     # Phase 2: CS:GO-Style Ready-Up
     # ------------------------------------------------------------------
 
     def mark_ready(self, user_id: int) -> PugPhase:
-        """Mark a queued player ready; transitions to MODE_VOTE when all are ready."""
+        """Mark a queued player ready; advances to MODE_VOTE or CAPTAIN_VOLUNTEER when all are ready."""
         if self.phase != PugPhase.READY_UP:
             raise PugError("Ready-up is not active.")
         if user_id not in self.players:
@@ -157,8 +173,13 @@ class PugSession:
 
         self.ready_ids.add(user_id)
         if len(self.ready_ids) == self.max_players:
-            self.phase = PugPhase.MODE_VOTE
             self.mode_votes.clear()
+            if self.mode_vote_enabled:
+                self.phase = PugPhase.MODE_VOTE
+            else:
+                self.mode = self.resolve_auto_mode()
+                self.captain_volunteers.clear()
+                self.phase = PugPhase.CAPTAIN_VOLUNTEER
         return self.phase
 
     def decline_ready(self, user_id: int) -> Player:
@@ -238,12 +259,15 @@ class PugSession:
     def volunteer_captain(
         self, user_id: int, rng: random.Random | None = None
     ) -> PugPhase:
-        """Volunteer as captain (Tadpoles cannot volunteer); starts once 2 volunteer."""
+        """Volunteer as captain (Tadpoles and captain-banned players cannot volunteer); starts once 2 volunteer."""
         if self.phase != PugPhase.CAPTAIN_VOLUNTEER:
             raise PugError("Captain volunteering is not active.")
         if user_id not in self.players:
             raise PugError("Only match participants can volunteer as captain.")
-        if self.players[user_id].is_tadpole:
+        player = self.players[user_id]
+        if player.is_captain_banned:
+            raise PugError("You are banned from captaining and cannot volunteer as captain.")
+        if player.is_tadpole:
             raise PugError("Tadpoles cannot volunteer as captain.")
         if user_id in self.captain_volunteers:
             raise PugError("You have already volunteered as captain.")
@@ -265,18 +289,50 @@ class PugSession:
     def finalize_captains(
         self, rng: random.Random | None = None
     ) -> tuple[Player, Player]:
-        """Pick 2 captains (preferring non-Tadpoles); lower-tier captain gets first pick (BLU)."""
+        """Pick 2 captains (preferring eligible non-Tadpoles, avoiding captain-banned players); lower-tier captain gets first pick (BLU)."""
         if self.phase != PugPhase.CAPTAIN_VOLUNTEER:
             raise PugError("Captain volunteering is not active.")
         chooser = rng or random.Random()
 
-        chosen_ids = list(self.captain_volunteers[:2])
+        chosen_ids = [
+            uid
+            for uid in self.captain_volunteers
+            if uid in self.players
+            and not self.players[uid].is_tadpole
+            and not self.players[uid].is_captain_banned
+        ][:2]
         remaining = [uid for uid in self.players if uid not in chosen_ids]
-        non_tadpoles = [uid for uid in remaining if not self.players[uid].is_tadpole]
-        tadpoles = [uid for uid in remaining if self.players[uid].is_tadpole]
+        pools = [
+            [
+                uid
+                for uid in remaining
+                if not self.players[uid].is_tadpole
+                and not self.players[uid].is_captain_banned
+            ],
+            [
+                uid
+                for uid in remaining
+                if self.players[uid].is_tadpole
+                and not self.players[uid].is_captain_banned
+            ],
+            [
+                uid
+                for uid in remaining
+                if not self.players[uid].is_tadpole
+                and self.players[uid].is_captain_banned
+            ],
+            [
+                uid
+                for uid in remaining
+                if self.players[uid].is_tadpole
+                and self.players[uid].is_captain_banned
+            ],
+        ]
 
         while len(chosen_ids) < 2:
-            pool = non_tadpoles if non_tadpoles else tadpoles
+            pool = next((p for p in pools if p), None)
+            if pool is None:
+                raise PugError("Not enough players to assign two captains.")
             pick = chooser.choice(pool)
             chosen_ids.append(pick)
             pool.remove(pick)
@@ -894,6 +950,9 @@ class PugSession:
             self.ready_ids.remove(out_user_id)
             self.ready_ids.add(in_player.user_id)
 
+        if out_user_id in self.captain_volunteers:
+            self.captain_volunteers.remove(out_user_id)
+
         if out_user_id in self.unpicked_ids:
             idx = self.unpicked_ids.index(out_user_id)
             self.unpicked_ids[idx] = in_player.user_id
@@ -918,6 +977,12 @@ class PugSession:
         if existing is None or existing == updated:
             return False
         self.players[updated.user_id] = updated
+        if (
+            self.phase == PugPhase.CAPTAIN_VOLUNTEER
+            and (updated.is_captain_banned or updated.is_tadpole)
+            and updated.user_id in self.captain_volunteers
+        ):
+            self.captain_volunteers.remove(updated.user_id)
         for team in (self.blu, self.red):
             cls = team.class_of(updated.user_id)
             if cls is not None:

@@ -94,6 +94,7 @@ class Player:
     is_tadpole: bool = False
     is_experienced: bool = False
     banned_classes: frozenset[TF2Class] = frozenset()
+    is_captain_banned: bool = False
 
 
 @dataclass

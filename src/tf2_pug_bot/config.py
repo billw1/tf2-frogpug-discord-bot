@@ -34,6 +34,9 @@ DEFAULT_CLASS_EMOJI_NAMES: dict[str, str] = {
 }
 
 DEFAULT_MAP_VOTE_RECENCY_WEIGHTS: tuple[float, ...] = (0.5, 0.75)
+VALID_VC_MOVE_MODES: frozenset[str] = frozenset(
+    {"immediate", "log_only", "match_start"}
+)
 
 DEFAULT_PLANNER_SLOTS: tuple[str, ...] = (
     "18:00",
@@ -121,6 +124,7 @@ class BotConfig:
     hl_whitelist_keyword: str = ""
     tournament_readymode: int = 0
     reuse_server: bool = True
+    auto_extend_server: bool = True
 
     pug_channel_id: int | None = None
     plan_channel_id: int | None = None
@@ -133,10 +137,13 @@ class BotConfig:
     tadpole_role_name: str = "Tadpole"
     experienced_role_name: str = "Experienced"
     pug_host_role_name: str = "Pug Hosts"
+    captain_banned_role_name: str = "Captain Banned"
     class_ban_role_prefix: str = "⛔"
 
     team_size: int = 9
     draft_order: str = "snake"
+    mode_vote: bool = False
+    restricted_max_tadpoles: int = 4
     queue_expire_timeout: int = 5400
     queue_nudge_grace: int = 600
     ready_up_timeout: int = 180
@@ -150,6 +157,9 @@ class BotConfig:
     match_start_grace_seconds: int = 300
     match_end_min_players: int = 2
     match_end_consecutive_checks: int = 2
+    rcon_log_host: str = ""
+    rcon_log_port: int = 0
+    vc_move_mode: str = "immediate"
 
     dev_mode: bool = False
     mock_serveme: bool = False
@@ -288,6 +298,13 @@ class BotConfig:
                 else DEFAULT_PLANNER_SLOTS
             )
 
+        raw_vc_move_mode = _pick_str(
+            toml_data, "match_monitor", "vc_move_mode", "VC_MOVE_MODE", "immediate"
+        ).lower()
+        vc_move_mode = (
+            raw_vc_move_mode if raw_vc_move_mode in VALID_VC_MOVE_MODES else "immediate"
+        )
+
         return cls(
             discord_token=os.getenv("DISCORD_TOKEN", "").strip(),
             serveme_api_key=os.getenv("SERVEME_API_KEY", "").strip(),
@@ -315,6 +332,13 @@ class BotConfig:
             ),
             reuse_server=_pick_bool(
                 toml_data, "serveme", "reuse_server", "REUSE_SERVER", True
+            ),
+            auto_extend_server=_pick_bool(
+                toml_data,
+                "serveme",
+                "auto_extend_server",
+                "AUTO_EXTEND_SERVER",
+                True,
             ),
             pug_channel_id=_pick_optional_id(
                 toml_data, "discord", "pug_channel_id", "PUG_CHANNEL_ID"
@@ -350,6 +374,13 @@ class BotConfig:
             pug_host_role_name=_pick_str(
                 toml_data, "roles", "pug_host", "PUG_HOST_ROLE_NAME", "Pug Hosts"
             ),
+            captain_banned_role_name=_pick_str(
+                toml_data,
+                "roles",
+                "captain_banned",
+                "CAPTAIN_BANNED_ROLE_NAME",
+                "Captain Banned",
+            ),
             class_ban_role_prefix=_pick_str(
                 toml_data, "roles", "class_ban_prefix", "CLASS_BAN_ROLE_PREFIX", "⛔"
             ),
@@ -357,6 +388,16 @@ class BotConfig:
             draft_order=_pick_str(
                 toml_data, "pug", "draft_order", "DRAFT_ORDER", "snake"
             ).lower(),
+            mode_vote=_pick_bool(
+                toml_data, "pug", "mode_vote", "MODE_VOTE", False
+            ),
+            restricted_max_tadpoles=_pick_int(
+                toml_data,
+                "pug",
+                "restricted_max_tadpoles",
+                "RESTRICTED_MAX_TADPOLES",
+                4,
+            ),
             queue_expire_timeout=_pick_int(
                 toml_data, "timers", "queue_expire", "QUEUE_EXPIRE_TIMEOUT", 5400
             ),
@@ -401,6 +442,16 @@ class BotConfig:
                 "MATCH_END_CONSECUTIVE_CHECKS",
                 2,
             ),
+            rcon_log_host=_pick_str(
+                toml_data, "match_monitor", "rcon_log_host", "RCON_LOG_HOST", ""
+            ),
+            rcon_log_port=max(
+                0,
+                _pick_int(
+                    toml_data, "match_monitor", "rcon_log_port", "RCON_LOG_PORT", 0
+                ),
+            ),
+            vc_move_mode=vc_move_mode,
             dev_mode=_pick_bool(toml_data, "dev", "dev_mode", "DEV_MODE", False),
             mock_serveme=_pick_bool(
                 toml_data, "dev", "mock_serveme", "MOCK_SERVEME", False

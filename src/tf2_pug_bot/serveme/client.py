@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import secrets
 from typing import Any
 
@@ -27,9 +27,21 @@ def _parse_iso_datetime(value: str | None) -> datetime | None:
     if not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def remaining_minutes(ends_at: datetime | None) -> float | None:
+    """Return minutes remaining until `ends_at` (UTC), or None if unknown."""
+    if ends_at is None:
+        return None
+    if ends_at.tzinfo is None:
+        ends_at = ends_at.replace(tzinfo=timezone.utc)
+    return (ends_at - datetime.now(timezone.utc)).total_seconds() / 60.0
 
 
 def _pick_server(
@@ -296,32 +308,51 @@ class ServemeClient:
             updated = True
         return updated
 
-    async def is_reservation_active(
-        self, reservation_id: int, *, min_minutes_remaining: int = 20
-    ) -> bool:
-        """Check whether an existing serveme.tf reservation is still active."""
+    async def check_reservation(
+        self, reservation_id: int
+    ) -> tuple[bool, datetime | None]:
+        """Return (is_running, ends_at) for an existing serveme.tf reservation."""
         try:
             data = await self._request_json(
                 "GET", f"{self._base_url}/api/reservations/{reservation_id}"
             )
         except ServemeAPIError:
-            return False
+            return False, None
 
         res = data.get("reservation", data)
+        ends_at = _parse_iso_datetime(res.get("ends_at"))
         if res.get("ended"):
-            return False
+            return False, ends_at
         status_str = str(res.get("status", "")).strip().lower()
         if status_str in {"ended", "ending"}:
-            return False
+            return False, ends_at
+        return True, ends_at
 
-        ends_at = _parse_iso_datetime(res.get("ends_at"))
-        if ends_at is not None:
-            now = datetime.now(timezone.utc)
-            if ends_at.tzinfo is None:
-                ends_at = ends_at.replace(tzinfo=timezone.utc)
-            if ends_at - now < timedelta(minutes=min_minutes_remaining):
-                return False
+    async def is_reservation_active(
+        self, reservation_id: int, *, min_minutes_remaining: int = 20
+    ) -> bool:
+        """Check whether an existing serveme.tf reservation is still active."""
+        running, ends_at = await self.check_reservation(reservation_id)
+        if not running:
+            return False
+        rem = remaining_minutes(ends_at)
+        if rem is not None and rem < min_minutes_remaining:
+            return False
         return True
+
+    async def extend_reservation(self, reservation_id: int) -> datetime | None:
+        """Extend an active serveme.tf reservation via POST /api/reservations/{id}/extend.
+
+        Returns the updated `ends_at` timestamp if included in the response, or None
+        when the server returns an empty body (e.g. HTTP 204).
+        """
+        data = await self._request_json(
+            "POST", f"{self._base_url}/api/reservations/{reservation_id}/extend"
+        )
+        res = data.get("reservation", data)
+        if not isinstance(res, dict):
+            return None
+        return _parse_iso_datetime(res.get("ends_at"))
 
     async def end_reservation(self, reservation_id: int) -> None:
         """Release an active serveme.tf reservation early."""
