@@ -10,6 +10,7 @@ import discord
 
 from tf2_pug_bot.bot.planner_manager import PLANNED_EVENT_PREFIX, PlanManager
 from tf2_pug_bot.bot.planner_ui import (
+    PlanCustomizeModal,
     PlanDraft,
     PlanPollView,
     build_plan_embed,
@@ -167,7 +168,7 @@ async def test_plan_embed_displays_aedt_local_time_and_rsvp_lists() -> None:
     assert len(clear_buttons) == 1
     assert clear_buttons[0].label == "Clear"
 
-    # Setup preview embed shows both AEDT and local time (and no Tomorrow button)
+    # Setup preview embed shows both AEDT and local time (and avoids duplicate thresholds when equal)
     draft = PlanDraft.from_config(
         guild_id=1, invoked_channel_id=10, creator_id=99, config=cfg, now=now
     )
@@ -175,6 +176,20 @@ async def test_plan_embed_displays_aedt_local_time_and_rsvp_lists() -> None:
     slot_field = setup_embed.fields[0].value
     assert "AEDT" in slot_field
     assert "<t:" in slot_field
+    assert "Confirms at 14+ (60m before) or 18 early" in (setup_embed.description or "")
+
+    draft.min_rsvps = 15
+    draft.confident_rsvps = 15
+    equal_setup_embed = build_plan_setup_embed(draft, guild, now=now)
+    assert "Confirms at 15+ players · Reminds" in (equal_setup_embed.description or "")
+    assert "early" not in (equal_setup_embed.description or "")
+
+    # Edit modal label swaps dynamically between AEDT (DST) and AEST (standard time)
+    summer_modal = PlanCustomizeModal(manager, draft, now=now)
+    assert summer_modal.slots_input.label == "Times (AEDT)"
+    winter_ts = int(datetime(2026, 7, 15, 17, 0, tzinfo=tz).timestamp())
+    winter_modal = PlanCustomizeModal(manager, draft, now=winter_ts)
+    assert winter_modal.slots_input.label == "Times (AEST)"
 
 
 def test_plan_embed_respects_discord_size_limits_at_high_scale() -> None:

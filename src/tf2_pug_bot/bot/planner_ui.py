@@ -17,6 +17,7 @@ from tf2_pug_bot.pug.planner import (
     format_slot_canonical_time,
     parse_time_slots,
     resolve_timezone,
+    tz_short_label,
 )
 
 if TYPE_CHECKING:
@@ -148,10 +149,16 @@ def build_plan_setup_embed(
         ping_text = f"⚠️ @{draft.ping_role_name} not found"
 
     future, past = draft.resolve_timestamps(current)
+    if draft.confident_rsvps <= draft.min_rsvps:
+        confirm_text = f"Confirms at {draft.min_rsvps}+ players"
+    else:
+        confirm_text = (
+            f"Confirms at {draft.min_rsvps}+ ({draft.announce_before_minutes}m before) "
+            f"or {draft.confident_rsvps} early"
+        )
     desc = (
         f"Posting in <#{draft.target_channel_id}> · Ping: {ping_text}\n"
-        f"Confirms at {draft.min_rsvps}+ ({draft.announce_before_minutes}m before) "
-        f"or {draft.confident_rsvps} early · Reminds {draft.reminder_before_minutes}m before"
+        f"{confirm_text} · Reminds {draft.reminder_before_minutes}m before"
     )
 
     embed = discord.Embed(
@@ -177,13 +184,18 @@ def build_plan_setup_embed(
 class PlanCustomizeModal(discord.ui.Modal, title="Edit PUG Poll"):
     """Modal letting a host edit time slots, thresholds, and optional title."""
 
-    def __init__(self, manager: PlanManager, draft: PlanDraft) -> None:
+    def __init__(
+        self, manager: PlanManager, draft: PlanDraft, *, now: float | None = None
+    ) -> None:
         super().__init__()
         self.manager = manager
         self.draft = draft
 
+        tz_label = tz_short_label(int(time.time() if now is None else now), draft.tz)
+        slots_label = f"Times ({tz_label})" if tz_label else "Times"
+
         self.slots_input = discord.ui.TextInput(
-            label="Times (AEDT)",
+            label=slots_label,
             placeholder="6pm, 7pm, 8pm, 9pm, 10pm",
             default=", ".join(draft.time_tokens),
             required=True,
