@@ -21,6 +21,145 @@ from tf2_pug_bot.pug.models import (
 
 QUEUE_LEGEND = "🐸 = Tadpole • 🎖️ = Experienced • 🛡️ = Med Priority"
 
+EMBED_TITLE_LIMIT = 256
+EMBED_DESCRIPTION_LIMIT = 4096
+EMBED_FIELD_NAME_LIMIT = 256
+EMBED_FIELD_VALUE_LIMIT = 1024
+EMBED_FOOTER_LIMIT = 2048
+EMBED_TOTAL_LIMIT = 6000
+EMBED_MAX_FIELDS = 25
+
+
+def _truncate_text(text: str, limit: int) -> str:
+    """Truncate text to at most `limit` chars without slicing mid-mention/emoji tag."""
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return text[: max(0, limit)]
+    cut = text[: limit - 1]
+    last_open = cut.rfind("<")
+    if last_open != -1 and last_open > cut.rfind(">"):
+        cut = cut[:last_open]
+    cut = cut.rstrip(" ·,(")
+    if not cut:
+        return f"{text[: limit - 1]}…"
+    return f"{cut}…"
+
+
+def _chunk_lines(
+    lines: list[str], max_len: int = EMBED_FIELD_VALUE_LIMIT
+) -> list[str]:
+    """Group newline-separated lines into chunks each <= `max_len` characters."""
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for raw_line in lines:
+        line = _truncate_text(raw_line, max_len)
+        sep = 1 if current else 0
+        if current and current_len + sep + len(line) > max_len:
+            chunks.append("\n".join(current))
+            current = [line]
+            current_len = len(line)
+        else:
+            current.append(line)
+            current_len += sep + len(line)
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
+
+
+def _chunks_embed_cost(
+    chunks: list[str], first_name: str, cont_name: str = "\u200b"
+) -> int:
+    return sum(
+        len(first_name if idx == 0 else cont_name) + len(chunk)
+        for idx, chunk in enumerate(chunks)
+    )
+
+
+def _add_chunked_field(
+    embed: discord.Embed,
+    name: str,
+    lines: list[str],
+    *,
+    continuation_name: str = "\u200b",
+    inline: bool = False,
+    max_len: int = EMBED_FIELD_VALUE_LIMIT,
+) -> None:
+    """Add a line-based field, splitting cleanly across continuation fields if > 1024 chars."""
+    chunks = _chunk_lines(lines, max_len=max_len)
+    first_name = _truncate_text(name, EMBED_FIELD_NAME_LIMIT)
+    cont_name = _truncate_text(continuation_name, EMBED_FIELD_NAME_LIMIT)
+    for idx, chunk in enumerate(chunks):
+        if len(embed.fields) >= EMBED_MAX_FIELDS:
+            break
+        embed.add_field(
+            name=first_name if idx == 0 else cont_name,
+            value=chunk,
+            inline=inline,
+        )
+
+
+def _build_draft_pool_chunks(
+    session: PugSession,
+    *,
+    pool_name: str,
+    class_emojis: Mapping[TF2Class, str] | None,
+    max_total_chars: int,
+    max_fields: int,
+    continuation_name: str = "\u200b",
+) -> list[str]:
+    """Build Draft Pool field chunks guaranteed to fit Discord's 1024/field and 6000/embed limits."""
+    if (
+        not session.unpicked_ids
+        or max_fields <= 0
+        or max_total_chars <= len(pool_name) + 1
+    ):
+        return []
+
+    candidates: list[tuple[bool, Mapping[TF2Class, str] | None]] = []
+    if class_emojis:
+        candidates.append((True, class_emojis))
+    candidates.append((True, None))
+    candidates.append((False, None))
+
+    for show_hints, emojis in candidates:
+        lines = [
+            _format_player_tag(
+                session.players[uid],
+                session,
+                show_draft_hints=show_hints,
+                class_emojis=emojis,
+            )
+            for uid in session.unpicked_ids
+        ]
+        chunks = _chunk_lines(lines, max_len=EMBED_FIELD_VALUE_LIMIT)
+        if (
+            len(chunks) <= max_fields
+            and _chunks_embed_cost(chunks, pool_name, continuation_name)
+            <= max_total_chars
+        ):
+            return chunks
+
+    compact_lines = [
+        _format_player_tag(session.players[uid], session, show_draft_hints=False)
+        for uid in session.unpicked_ids
+    ]
+    chunks = _chunk_lines(compact_lines, max_len=EMBED_FIELD_VALUE_LIMIT)[:max_fields]
+    fitted: list[str] = []
+    remaining = max_total_chars
+    for idx, chunk in enumerate(chunks):
+        fname = pool_name if idx == 0 else continuation_name
+        avail = remaining - len(fname)
+        if avail <= 0:
+            break
+        trimmed = _truncate_text(chunk, min(EMBED_FIELD_VALUE_LIMIT, avail))
+        if not trimmed:
+            break
+        fitted.append(trimmed)
+        remaining -= len(fname) + len(trimmed)
+    return fitted
+
 
 def resolve_class_emojis(
     guild: discord.Guild | None, config: BotConfig
@@ -194,36 +333,42 @@ def _format_team_roster(
     *,
     class_emojis: Mapping[TF2Class, str] | None = None,
 ) -> str:
-    lines: list[str] = []
-    for cls in TF2Class:
-        prefix = (
-            f"{class_emojis[cls]}"
-            if class_emojis and cls in class_emojis
-            else f"**{cls.value}:**"
-        )
-        player = team.roster.get(cls)
-        if player is not None:
-            icons = ""
-            if player.user_id == team.captain_id:
-                icons += " 👑"
-            if player.is_tadpole:
-                icons += " 🐸"
-            elif player.is_experienced:
-                icons += " 🎖️"
-            if player.user_id in session.auto_picked_ids:
-                icons += " 🎲"
-            lines.append(
-                f"{prefix} {_mention_or_name(player.user_id, session)}{icons}"
+    def _render(emojis: Mapping[TF2Class, str] | None) -> str:
+        lines: list[str] = []
+        for cls in TF2Class:
+            prefix = (
+                f"{emojis[cls]}"
+                if emojis and cls in emojis
+                else f"**{cls.value}:**"
             )
-        else:
-            lines.append(f"{prefix} —")
-    pending_uid = session.pending_class_picks.get(team.name)
-    if pending_uid is not None and pending_uid in session.players:
-        auto_badge = " 🎲" if pending_uid in session.auto_picked_ids else ""
-        lines.append(
-            f"⏳ {_mention_or_name(pending_uid, session)}{auto_badge}"
-        )
-    return "\n".join(lines)
+            player = team.roster.get(cls)
+            if player is not None:
+                icons = ""
+                if player.user_id == team.captain_id:
+                    icons += " 👑"
+                if player.is_tadpole:
+                    icons += " 🐸"
+                elif player.is_experienced:
+                    icons += " 🎖️"
+                if player.user_id in session.auto_picked_ids:
+                    icons += " 🎲"
+                lines.append(
+                    f"{prefix} {_mention_or_name(player.user_id, session)}{icons}"
+                )
+            else:
+                lines.append(f"{prefix} —")
+        pending_uid = session.pending_class_picks.get(team.name)
+        if pending_uid is not None and pending_uid in session.players:
+            auto_badge = " 🎲" if pending_uid in session.auto_picked_ids else ""
+            lines.append(
+                f"⏳ {_mention_or_name(pending_uid, session)}{auto_badge}"
+            )
+        return "\n".join(lines)
+
+    rendered = _render(class_emojis)
+    if len(rendered) > EMBED_FIELD_VALUE_LIMIT and class_emojis:
+        rendered = _render(None)
+    return _truncate_text(rendered, EMBED_FIELD_VALUE_LIMIT)
 
 
 def _mode_badge(mode: PugMode) -> str:
@@ -326,7 +471,7 @@ def build_pug_embed(
                 f"{idx}. {_format_player_tag(p, session)}"
                 for idx, p in enumerate(session.players.values(), start=1)
             ]
-            embed.add_field(name="Players", value="\n".join(lines), inline=False)
+            _add_chunked_field(embed, "Players", lines, inline=False)
         else:
             embed.add_field(name="Players", value="*Empty*", inline=False)
         footer_text = (
@@ -343,7 +488,7 @@ def build_pug_embed(
             f"{'✅' if p.user_id in session.ready_ids else '⏳'} {_mention_or_name(p.user_id, session)}"
             for p in session.players.values()
         ]
-        embed.add_field(name="Players", value="\n".join(lines), inline=False)
+        _add_chunked_field(embed, "Players", lines, inline=False)
 
     elif session.phase == PugPhase.MODE_VOTE:
         desc = f"Ties → **Unrestricted**\n{timer}" if timer else "Ties → **Unrestricted**"
@@ -465,24 +610,31 @@ def build_pug_embed(
                     for c in sorted(tad_classes, key=lambda c: c.value)
                 )
                 embed.add_field(
-                    name="🐸 Tadpole Classes", value=tad_text, inline=False
+                    name="🐸 Tadpole Classes",
+                    value=_truncate_text(tad_text, EMBED_FIELD_VALUE_LIMIT),
+                    inline=False,
                 )
 
         if session.unpicked_ids:
-            pool_lines = [
-                _format_player_tag(
-                    session.players[uid],
-                    session,
-                    show_draft_hints=True,
-                    class_emojis=class_emojis,
-                )
-                for uid in session.unpicked_ids
-            ]
-            embed.add_field(
-                name=f"Pool ({len(session.unpicked_ids)})",
-                value="\n".join(pool_lines),
-                inline=False,
+            footer_len = (
+                len(_truncate_text(footer_text, EMBED_FOOTER_LIMIT))
+                if footer_text
+                else 0
             )
+            pool_name = f"Pool ({len(session.unpicked_ids)})"
+            pool_chunks = _build_draft_pool_chunks(
+                session,
+                pool_name=pool_name,
+                class_emojis=class_emojis,
+                max_total_chars=EMBED_TOTAL_LIMIT - len(embed) - footer_len,
+                max_fields=EMBED_MAX_FIELDS - len(embed.fields),
+            )
+            for idx, chunk in enumerate(pool_chunks):
+                embed.add_field(
+                    name=pool_name if idx == 0 else "\u200b",
+                    value=chunk,
+                    inline=False,
+                )
 
     elif session.phase == PugPhase.MAP_VOTE:
         voted_count = len(session.map_votes)
@@ -524,10 +676,8 @@ def build_pug_embed(
                     f"`{bar}` **{pct}%** `{entry.map_name}` ({entry.votes}){recency}"
                 )
             if breakdown_lines:
-                embed.add_field(
-                    name="Weighted Odds",
-                    value="\n".join(breakdown_lines),
-                    inline=False,
+                _add_chunked_field(
+                    embed, "Weighted Odds", breakdown_lines, inline=False
                 )
 
     elif session.phase == PugPhase.BOOKING:
@@ -584,8 +734,14 @@ def build_pug_embed(
             color=discord.Color.dark_grey(),
         )
 
+    if embed.title and len(embed.title) > EMBED_TITLE_LIMIT:
+        embed.title = _truncate_text(embed.title, EMBED_TITLE_LIMIT)
+    if embed.description and len(embed.description) > EMBED_DESCRIPTION_LIMIT:
+        embed.description = _truncate_text(
+            embed.description, EMBED_DESCRIPTION_LIMIT
+        )
     if footer_text:
-        embed.set_footer(text=footer_text)
+        embed.set_footer(text=_truncate_text(footer_text, EMBED_FOOTER_LIMIT))
     return embed
 
 

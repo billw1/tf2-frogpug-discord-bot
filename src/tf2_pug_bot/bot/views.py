@@ -9,6 +9,7 @@ import discord
 from tf2_pug_bot.bot.embeds import (
     _class_label,
     _mode_badge,
+    _truncate_text,
     format_draft_class_hints,
     format_timer_bar,
 )
@@ -394,18 +395,25 @@ def _build_map_vote_header_text(
     if status_note:
         lines.append(f"*{status_note}*")
 
-    blu_line = _format_compact_team_line(
-        session.blu, session, class_emojis=class_emojis
-    )
-    red_line = _format_compact_team_line(
-        session.red, session, class_emojis=class_emojis
-    )
-    if blu_line or red_line:
-        lines.append(
-            f"🔵 **BLU:** {blu_line or '*Empty*'}\n"
-            f"🔴 **RED:** {red_line or '*Empty*'}"
+    def _render(emojis: Mapping[TF2Class, str] | None) -> str:
+        blu_line = _format_compact_team_line(
+            session.blu, session, class_emojis=emojis
         )
-    return "\n".join(lines)
+        red_line = _format_compact_team_line(
+            session.red, session, class_emojis=emojis
+        )
+        out = list(lines)
+        if blu_line or red_line:
+            out.append(
+                f"🔵 **BLU:** {blu_line or '*Empty*'}\n"
+                f"🔴 **RED:** {red_line or '*Empty*'}"
+            )
+        return "\n".join(out)
+
+    text = _render(class_emojis)
+    if len(text) > 4000 and class_emojis:
+        text = _render(None)
+    return _truncate_text(text, 4000)
 
 
 class _MapVoteButton(discord.ui.Button):

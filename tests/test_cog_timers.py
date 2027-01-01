@@ -2721,3 +2721,276 @@ async def test_monitor_live_match_auto_extends_and_warns_once_on_failure(
     assert "AU Sydney #3" in warn_text
 
     await cog.cog_unload()
+
+
+def _make_realistic_class_emojis(prefix: str = "") -> dict:
+    from tf2_pug_bot.pug.models import TF2Class
+
+    names = {
+        TF2Class.SCOUT: f"{prefix}scout",
+        TF2Class.SOLDIER: f"{prefix}soldier",
+        TF2Class.PYRO: f"{prefix}pyro",
+        TF2Class.DEMOMAN: f"{prefix}demo",
+        TF2Class.HEAVY: f"{prefix}heavy",
+        TF2Class.ENGINEER: f"{prefix}engi",
+        TF2Class.MEDIC: f"{prefix}medic",
+        TF2Class.SNIPER: f"{prefix}sniper",
+        TF2Class.SPY: f"{prefix}spy",
+    }
+    return {
+        cls: f"<:{ename}:{1234567890123456780 + idx}>"
+        for idx, (cls, ename) in enumerate(names.items())
+    }
+
+
+def _assert_valid_discord_embed(embed) -> None:
+    assert len(embed.fields) <= 25
+    assert len(embed) <= 6000
+    if embed.title is not None:
+        assert len(embed.title) <= 256
+    if embed.description is not None:
+        assert len(embed.description) <= 4096
+    if embed.footer and embed.footer.text is not None:
+        assert len(embed.footer.text) <= 2048
+    for field in embed.fields:
+        assert 1 <= len(field.name) <= 256
+        assert 1 <= len(field.value) <= 1024
+
+
+def test_draft_pool_splits_across_fields_when_over_1024_chars_with_class_emojis() -> None:
+    from tf2_pug_bot.bot.embeds import build_pug_embed
+    from tf2_pug_bot.pug.models import Player, PugMode, PugPhase, TF2Class
+
+    emojis = _make_realistic_class_emojis()
+    session = PugSession(team_size=9)
+    session.mode = PugMode.RESTRICTED
+    session.phase = PugPhase.DRAFT_PLAYER_PICK
+
+    cap_blu = Player(100000000000000001, "Bill", is_experienced=True)
+    cap_red = Player(100000000000000002, "RedCap", is_experienced=True)
+    session.players[cap_blu.user_id] = cap_blu
+    session.players[cap_red.user_id] = cap_red
+    session.blu.captain_id = cap_blu.user_id
+    session.red.captain_id = cap_red.user_id
+    session.blu.roster[TF2Class.SOLDIER] = cap_blu
+    session.red.roster[TF2Class.DEMOMAN] = cap_red
+
+    # 16 unpicked players, most with 4 class ban roles (realistic prod 9v9)
+    bans = frozenset(
+        {TF2Class.SCOUT, TF2Class.PYRO, TF2Class.HEAVY, TF2Class.SNIPER}
+    )
+    for i in range(16):
+        uid = 200000000000000000 + i
+        player = Player(
+            uid,
+            f"Player{i}",
+            is_tadpole=(i < 2),
+            is_experienced=(i >= 2),
+            banned_classes=frozenset() if i < 2 else bans,
+        )
+        session.players[uid] = player
+        session.unpicked_ids.append(uid)
+
+    embed = build_pug_embed(session, class_emojis=emojis)
+    _assert_valid_discord_embed(embed)
+
+    pool_fields = [
+        f for f in embed.fields if f.name == "Pool (16)" or f.name == "\u200b"
+    ]
+    # Must split into multiple <=1024 fields while preserving every player and custom emoji
+    assert len(pool_fields) >= 2
+    assert pool_fields[0].name == "Pool (16)"
+    assert all(f.name == "\u200b" for f in pool_fields[1:])
+    combined_pool = "\n".join(f.value for f in pool_fields)
+    for uid in session.unpicked_ids:
+        assert f"<@{uid}>" in combined_pool
+    assert emojis[TF2Class.SNIPER] in combined_pool
+
+    # Small pool still renders as a single Pool field without continuation fields
+    session.unpicked_ids = session.unpicked_ids[:2]
+    small_embed = build_pug_embed(session, class_emojis=emojis)
+    _assert_valid_discord_embed(small_embed)
+    assert [f.name for f in small_embed.fields].count("Pool (2)") == 1
+    assert "\u200b" not in [f.name for f in small_embed.fields]
+
+
+def test_draft_pool_falls_back_to_text_hints_when_emojis_exceed_6000_embed_limit() -> None:
+    from tf2_pug_bot.bot.embeds import build_pug_embed
+    from tf2_pug_bot.pug.models import Player, PugMode, PugPhase, TF2Class
+
+    # Long emoji names + all 9 banned classes on all 16 unpicked players ->
+    # raw emoji pool alone would exceed Discord's 6,000-char total embed limit.
+    emojis = _make_realistic_class_emojis(prefix="tf2_highlander_class_")
+    session = PugSession(team_size=9)
+    session.mode = PugMode.UNRESTRICTED
+    session.phase = PugPhase.DRAFT_PLAYER_PICK
+
+    cap_blu = Player(100000000000000001, "Bill", is_experienced=True)
+    cap_red = Player(100000000000000002, "RedCap", is_experienced=True)
+    session.players[cap_blu.user_id] = cap_blu
+    session.players[cap_red.user_id] = cap_red
+    session.blu.captain_id = cap_blu.user_id
+    session.red.captain_id = cap_red.user_id
+    session.blu.roster[TF2Class.MEDIC] = cap_blu
+    session.red.roster[TF2Class.MEDIC] = cap_red
+
+    all_classes = frozenset(TF2Class)
+    for i in range(16):
+        uid = 300000000000000000 + i
+        session.players[uid] = Player(
+            uid,
+            f"AllClass{i}",
+            is_experienced=True,
+            banned_classes=all_classes,
+        )
+        session.unpicked_ids.append(uid)
+
+    embed = build_pug_embed(session, class_emojis=emojis)
+    _assert_valid_discord_embed(embed)
+
+    pool_fields = [
+        f for f in embed.fields if f.name == "Pool (16)" or f.name == "\u200b"
+    ]
+    assert len(pool_fields) >= 2
+    combined_pool = "\n".join(f.value for f in pool_fields)
+    for uid in session.unpicked_ids:
+        assert f"<@{uid}>" in combined_pool
+    # Degraded cleanly from custom emojis to text class names so all hints still fit
+    assert "⭐" in combined_pool
+    assert "Scout" in combined_pool
+
+
+def test_truncate_text_never_splits_custom_emoji_or_mention() -> None:
+    from tf2_pug_bot.bot.embeds import _truncate_text
+
+    text = "<@123456789012345678> ⭐ <:scout:1234567890123456789> <:sniper:1234567890123456789>"
+    truncated = _truncate_text(text, 40)
+    assert len(truncated) <= 40
+    assert truncated.endswith("…")
+    assert truncated.count("<") == truncated.count(">")
+
+
+async def test_captain_class_pick_transition_to_draft_respects_discord_embed_limits(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugMode, PugPhase, TF2Class
+
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = 42
+    guild.get_member.return_value = None
+    emoji_map = {
+        "scout": 1234567890123456781,
+        "soldier": 1234567890123456782,
+        "pyro": 1234567890123456783,
+        "demo": 1234567890123456784,
+        "heavy": 1234567890123456785,
+        "engi": 1234567890123456786,
+        "medic": 1234567890123456787,
+        "sniper": 1234567890123456788,
+        "spy": 1234567890123456789,
+    }
+    guild_emojis = []
+    for ename, eid in emoji_map.items():
+        em = MagicMock()
+        em.name = ename
+        em.__str__.return_value = f"<:{ename}:{eid}>"
+        guild_emojis.append(em)
+    guild.emojis = guild_emojis
+
+    edited_embeds: list[discord.Embed] = []
+
+    async def _checked_edit(**kwargs):
+        embed = kwargs.get("embed")
+        if embed is not None:
+            _assert_valid_discord_embed(embed)
+            edited_embeds.append(embed)
+
+    msg = MagicMock(spec=discord.Message)
+    msg.id = 9001
+    msg.edit = AsyncMock(side_effect=_checked_edit)
+    msg.delete = AsyncMock()
+
+    sent_pings: list[str] = []
+
+    async def _checked_send(content: str = "", **kwargs):
+        embed = kwargs.get("embed")
+        if embed is not None:
+            _assert_valid_discord_embed(embed)
+        if content:
+            sent_pings.append(content)
+        m = MagicMock(spec=discord.Message)
+        m.edit = AsyncMock()
+        m.delete = AsyncMock()
+        return m
+
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 777
+    channel.name = "pugbot"
+    channel.guild = guild
+    channel.send = AsyncMock(side_effect=_checked_send)
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=BotConfig(class_emoji_mode=True),
+        serveme=ServemeClient(api_key=""),
+        rcon=SourceRconClient(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+
+    session = PugSession(team_size=9)
+    session.mode = PugMode.RESTRICTED
+    session.phase = PugPhase.CAPTAIN_CLASS_PICK
+    blu_id = 100000000000000001
+    red_id = 100000000000000002
+    session.players[blu_id] = Player(blu_id, "Bill", is_experienced=True)
+    session.players[red_id] = Player(red_id, "RedCap", is_experienced=True)
+    session.blu.captain_id = blu_id
+    session.red.captain_id = red_id
+
+    bans = frozenset(
+        {TF2Class.SCOUT, TF2Class.SOLDIER, TF2Class.PYRO, TF2Class.SNIPER}
+    )
+    for i in range(16):
+        uid = 400000000000000000 + i
+        session.players[uid] = Player(
+            uid,
+            f"P{i}",
+            is_tadpole=(i < 2),
+            is_experienced=(i >= 2),
+            banned_classes=frozenset() if i < 2 else bans,
+        )
+        session.unpicked_ids.append(uid)
+
+    state = ChannelPugState(session=session, message=msg)
+    cog.live_matches[channel.id] = state
+
+    def _interaction(uid: int):
+        inter = MagicMock(spec=discord.Interaction)
+        inter.user = MagicMock(id=uid)
+        inter.channel = channel
+        inter.guild = guild
+        inter.response = MagicMock()
+        inter.response.is_done.return_value = False
+        inter.response.defer = AsyncMock()
+        inter.response.send_message = AsyncMock()
+        inter.followup = MagicMock()
+        inter.followup.send = AsyncMock()
+        return inter
+
+    # Captain 1 (RED) picks Demoman -> stays in CAPTAIN_CLASS_PICK
+    await cog.handle_captain_class_pick(_interaction(red_id), channel.id, TF2Class.DEMOMAN)
+    assert session.phase == PugPhase.CAPTAIN_CLASS_PICK
+    assert session.red.class_of(red_id) == TF2Class.DEMOMAN
+
+    # Captain 2 (BLU) picks Soldier -> transitions to DRAFT_PLAYER_PICK and renders cleanly
+    await cog.handle_captain_class_pick(_interaction(blu_id), channel.id, TF2Class.SOLDIER)
+    assert session.phase == PugPhase.DRAFT_PLAYER_PICK
+    assert session.blu.class_of(blu_id) == TF2Class.SOLDIER
+    assert edited_embeds[-1].title == "Draft — 🔒 Restricted"
+    assert any(f"<@{blu_id}>" in p for p in sent_pings)
+
+    await cog.cog_unload()
