@@ -320,6 +320,7 @@ def make_realistic_member(
     """Create a realistic `discord.Member` mock with roles, permissions, and voice state."""
     member = MagicMock(spec=discord.Member)
     member.id = user_id
+    member.bot = False
     member.display_name = display_name
     member.name = display_name
     member.mention = f"<@{user_id}>"
@@ -367,6 +368,7 @@ class StrictFakeMessage:
     embeds: list[discord.Embed] = field(default_factory=list)
     view: discord.ui.BaseView | None = None
     attachment_names: set[str] = field(default_factory=set)
+    allowed_mentions: discord.AllowedMentions | None = None
     is_v2: bool = False
     deleted: bool = False
     edit_count: int = 0
@@ -436,6 +438,8 @@ class StrictFakeMessage:
         self.embeds = new_embeds
         self.view = new_view
         self.attachment_names = new_attachments
+        if "allowed_mentions" in kwargs:
+            self.allowed_mentions = kwargs["allowed_mentions"]
         self.edit_count += 1
         now = time.monotonic()
         self.edit_timestamps.append(now)
@@ -517,6 +521,7 @@ class StrictFakeTextChannel(discord.TextChannel):
             embeds=embeds,
             view=view,
             attachment_names=att_names,
+            allowed_mentions=kwargs.get("allowed_mentions"),
             is_v2=isinstance(view, discord.ui.LayoutView),
         )
         msg.history.append(

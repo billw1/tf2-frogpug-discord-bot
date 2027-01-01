@@ -940,3 +940,135 @@ async def test_planner_fill_ping_mentions_close_slots_and_deletes_old_messages(
         await restarted_mgr.close()
     finally:
         await mgr.close()
+
+
+async def test_lobby_vc_queue_reminder_lifecycle_and_filters(
+    tmp_path: Path,
+) -> None:
+    """Lobby VC joins remind unqueued players in #pugbot after delay, skip returns/cooldowns, and auto-delete."""
+    from tf2_pug_bot.bot.pug_cog import is_stale_pug_message
+
+    guild = StrictFakeGuild()
+    channel = guild.add_channel(
+        StrictFakeTextChannel(1583861873433120900, "pugbot", guild)
+    )
+    lobby_vc = guild.add_channel(
+        StrictFakeVoiceChannel(1583861337937940530, "PUG Lobby", guild)
+    )
+    blu_vc = guild.add_channel(
+        StrictFakeVoiceChannel(1583861415221923931, "BLU", guild)
+    )
+    red_vc = guild.add_channel(
+        StrictFakeVoiceChannel(1583861373622820997, "RED", guild)
+    )
+
+    alice = guild.add_member(make_realistic_member(310000000000000001, "Alice", guild=guild))
+    bob = guild.add_member(make_realistic_member(310000000000000002, "Bob", guild=guild))
+    charlie = guild.add_member(make_realistic_member(310000000000000003, "Charlie", guild=guild))
+    dave = guild.add_member(make_realistic_member(310000000000000004, "Dave", guild=guild))
+    eve = guild.add_member(make_realistic_member(310000000000000005, "Eve", guild=guild))
+    bot_user = make_realistic_member(310000000000000006, "MusicBot", guild=guild)
+    bot_user.bot = True
+    guild.add_member(bot_user)
+
+    cfg = BotConfig(
+        pug_channel_id=channel.id,
+        lobby_voice_channel_id=lobby_vc.id,
+        blu_voice_channel_id=blu_vc.id,
+        red_voice_channel_id=red_vc.id,
+        team_size=9,
+        history_file=tmp_path / "history.json",
+        plans_file=tmp_path / "plans.json",
+    )
+    cog = PugCog(
+        bot=_make_bot_mock(guild),
+        config=cfg,
+        serveme=ServemeClient(api_key=""),
+        rcon=SourceRconClient(),
+        history=PugHistoryStore(cfg.history_file),
+    )
+    cog._lobby_reminder_delay = 0.04
+    cog._lobby_reminder_cooldown = 3600.0
+    cog._refresh_min_interval = 0.01
+
+    def _vs(vc):
+        return MagicMock(channel=vc)
+
+    async def _join_vc(member, from_vc, to_vc) -> None:
+        await member.move_to(to_vc)
+        await cog.on_voice_state_update(member, _vs(from_vc), _vs(to_vc))
+
+    try:
+        await cog.open_new_queue(channel)
+        assert channel.send_count == 1  # Queue embed
+
+        # 1. Alice joins Lobby VC (not in queue) -> reminded after delay
+        await _join_vc(alice, None, lobby_vc)
+        assert channel.send_count == 1  # Not sent immediately
+        await asyncio.sleep(0.08)
+        assert channel.send_count == 2
+        rem_msg1 = channel.sent_messages[-1]
+        assert rem_msg1.deleted is False
+        assert f"<@{alice.id}>" in rem_msg1.content
+        assert rem_msg1.content.startswith("👋")
+        assert rem_msg1.allowed_mentions is not None
+        assert [u.id for u in rem_msg1.allowed_mentions.users] == [alice.id]
+        # Stale-message detector cleans up leftover lobby reminders on restart
+        assert is_stale_pug_message(rem_msg1, channel.bot_user.id) is True
+
+        # 2. Bob joins Lobby VC -> deletes old reminder, posts combined one pinging ONLY Bob
+        await _join_vc(bob, None, lobby_vc)
+        await asyncio.sleep(0.08)
+        assert channel.send_count == 3
+        rem_msg2 = channel.sent_messages[-1]
+        assert rem_msg1.deleted is True
+        assert rem_msg2.deleted is False
+        assert f"<@{alice.id}>" in rem_msg2.content
+        assert f"<@{bob.id}>" in rem_msg2.content
+        assert rem_msg2.allowed_mentions is not None
+        assert [u.id for u in rem_msg2.allowed_mentions.users] == [bob.id]
+
+        # 3. Alice clicks Join -> reminder edits in place (no ping) to show only Bob
+        inter_join = StrictFakeInteraction(alice, channel, guild)
+        await cog.handle_join(inter_join, channel.id)
+        assert rem_msg2.deleted is False
+        assert f"<@{alice.id}>" not in rem_msg2.content
+        assert f"<@{bob.id}>" in rem_msg2.content
+        assert rem_msg2.allowed_mentions is not None
+        assert rem_msg2.allowed_mentions.users is False
+
+        # 4. Bob leaves Lobby VC -> reminder is deleted cleanly
+        await _join_vc(bob, lobby_vc, None)
+        assert rem_msg2.deleted is True
+        assert channel.id not in cog._lobby_reminder_messages
+
+        # 5. Charlie joins Lobby VC and clicks Join BEFORE delay expires -> no reminder sent
+        sends_before = channel.send_count
+        await _join_vc(charlie, None, lobby_vc)
+        await cog.handle_join(StrictFakeInteraction(charlie, channel, guild), channel.id)
+        await asyncio.sleep(0.08)
+        assert channel.send_count == sends_before
+
+        # 6. Dave joins Lobby VC and leaves BEFORE delay expires -> no reminder sent
+        await _join_vc(dave, None, lobby_vc)
+        await _join_vc(dave, lobby_vc, None)
+        await asyncio.sleep(0.08)
+        assert channel.send_count == sends_before
+
+        # 7. Eve returns from BLU VC to Lobby VC -> skipped (no reminder)
+        await eve.move_to(blu_vc)
+        await _join_vc(eve, blu_vc, lobby_vc)
+        await asyncio.sleep(0.08)
+        assert channel.send_count == sends_before
+
+        # 8. Bot user joins Lobby VC -> skipped
+        await _join_vc(bot_user, None, lobby_vc)
+        await asyncio.sleep(0.08)
+        assert channel.send_count == sends_before
+
+        # 9. Bob rejoins Lobby VC within 1-hour cooldown -> skipped
+        await _join_vc(bob, None, lobby_vc)
+        await asyncio.sleep(0.08)
+        assert channel.send_count == sends_before
+    finally:
+        await cog.cog_unload()

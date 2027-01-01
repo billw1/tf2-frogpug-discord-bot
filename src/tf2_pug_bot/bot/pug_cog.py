@@ -90,7 +90,7 @@ _ACTIVE_EMBED_PREFIXES: tuple[str, ...] = (
 )
 
 
-_PING_PREFIXES: tuple[str, ...] = ("🔔", "👑", "⏱️", "🔵", "🔴", "Still in queue?")
+_PING_PREFIXES: tuple[str, ...] = ("🔔", "👑", "⏱️", "🔵", "🔴", "Still in queue?", "👋")
 
 _PUG_TARGET_CHOICES: list[app_commands.Choice[str]] = [
     app_commands.Choice(name="Current PUG", value="live"),
@@ -307,6 +307,13 @@ class PugCog(commands.Cog):
         self._presence_last_sync: dict[int, float] = {}
         self._presence_channels: dict[int, discord.TextChannel] = {}
         self._presence_fallbacks: dict[int, PugSession | None] = {}
+        self._lobby_reminder_delay: float = 15.0
+        self._lobby_reminder_cooldown: float = 3600.0
+        self._lobby_reminder_tasks: dict[tuple[int, int], asyncio.Task[None]] = {}
+        self._lobby_reminder_last_sent: dict[tuple[int, int], float] = {}
+        self._lobby_reminder_users: dict[int, list[int]] = {}
+        self._lobby_reminder_messages: dict[int, discord.Message] = {}
+        self._lobby_reminder_locks: dict[int, asyncio.Lock] = {}
 
     def _active_pug_is_live(self, channel_id: int) -> bool:
         active = self.live_matches.get(channel_id)
@@ -483,6 +490,243 @@ class PugCog(commands.Cog):
         except Exception:
             logger.exception("Presence sync worker error in channel %s", channel_id)
 
+    def _lobby_reminder_lock(self, channel_id: int) -> asyncio.Lock:
+        lock = self._lobby_reminder_locks.get(channel_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._lobby_reminder_locks[channel_id] = lock
+        return lock
+
+    def _cancel_lobby_reminder_task(self, guild_id: int, user_id: int) -> None:
+        key = (guild_id, user_id)
+        task = self._lobby_reminder_tasks.pop(key, None)
+        current = asyncio.current_task()
+        if task is not None and not task.done() and task is not current:
+            task.cancel()
+
+    def _resolve_lobby_reminder_queue(
+        self, guild: discord.Guild
+    ) -> tuple[discord.TextChannel, ChannelPugState] | None:
+        candidate_ids: list[int] = []
+        if (
+            self.config.pug_channel_id is not None
+            and self.config.pug_channel_id in self.channels
+        ):
+            candidate_ids.append(self.config.pug_channel_id)
+        for ch_id in self.channels:
+            if ch_id not in candidate_ids:
+                candidate_ids.append(ch_id)
+
+        for ch_id in candidate_ids:
+            state = self.channels.get(ch_id)
+            if state is None or state.session.phase != PugPhase.QUEUE:
+                continue
+            if len(state.session.players) >= state.session.max_players:
+                continue
+            ch = guild.get_channel(ch_id)
+            if isinstance(ch, discord.TextChannel):
+                return ch, state
+        return None
+
+    def _is_eligible_for_lobby_reminder(
+        self,
+        guild_id: int,
+        channel_id: int,
+        queue_state: ChannelPugState,
+        user_id: int,
+    ) -> bool:
+        if user_id in queue_state.session.players:
+            return False
+        live_state = self.live_matches.get(channel_id)
+        if (
+            live_state is not None
+            and live_state.session.phase != PugPhase.CANCELLED
+            and live_state.session.is_participant(user_id)
+        ):
+            return False
+        last = self._lobby_reminder_last_sent.get((guild_id, user_id))
+        if last is not None and (time.monotonic() - last) < self._lobby_reminder_cooldown:
+            return False
+        return True
+
+    async def _sync_lobby_reminder_message_locked(
+        self,
+        channel: discord.TextChannel,
+        *,
+        newly_added: int | None = None,
+        is_next_queue: bool = False,
+    ) -> None:
+        """Create, edit, or delete the shared Lobby VC reminder message. Caller holds channel reminder lock."""
+        user_ids = self._lobby_reminder_users.get(channel.id, [])
+        existing = self._lobby_reminder_messages.get(channel.id)
+        if not user_ids:
+            self._lobby_reminder_users.pop(channel.id, None)
+            if existing is not None:
+                self._lobby_reminder_messages.pop(channel.id, None)
+                await self._try_delete_message(existing)
+            return
+
+        mentions = ", ".join(f"<@{uid}>" for uid in user_ids)
+        suffix = "for the next PUG" if is_next_queue else "for the PUG"
+        content = (
+            f"👋 {mentions} — you're in Lobby VC! "
+            f"Click **Join** above to add up {suffix}."
+        )[:2000]
+
+        if newly_added is not None:
+            if existing is not None:
+                self._lobby_reminder_messages.pop(channel.id, None)
+                await self._try_delete_message(existing)
+            allowed = discord.AllowedMentions(
+                users=[discord.Object(id=newly_added)],
+                roles=False,
+                everyone=False,
+            )
+            try:
+                self._lobby_reminder_messages[channel.id] = await channel.send(
+                    content, allowed_mentions=allowed
+                )
+            except discord.HTTPException as exc:
+                logger.warning("Failed to send lobby queue reminder: %s", exc)
+            return
+
+        if existing is not None:
+            try:
+                await existing.edit(
+                    content=content,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            except discord.NotFound:
+                self._lobby_reminder_messages.pop(channel.id, None)
+            except discord.HTTPException as exc:
+                logger.warning("Failed to edit lobby queue reminder: %s", exc)
+                self._lobby_reminder_messages.pop(channel.id, None)
+                await self._try_delete_message(existing)
+
+        try:
+            self._lobby_reminder_messages[channel.id] = await channel.send(
+                content, allowed_mentions=discord.AllowedMentions.none()
+            )
+        except discord.HTTPException as exc:
+            logger.warning("Failed to repost lobby queue reminder: %s", exc)
+
+    async def _dismiss_lobby_reminder_user(
+        self, guild: discord.Guild, user_id: int, *, channel_id: int | None = None
+    ) -> None:
+        """Remove `user_id` from pending/active Lobby VC queue reminders."""
+        self._cancel_lobby_reminder_task(guild.id, user_id)
+        target_ids = (
+            [channel_id]
+            if channel_id is not None
+            else [
+                ch_id
+                for ch_id, uids in list(self._lobby_reminder_users.items())
+                if user_id in uids
+            ]
+        )
+        for ch_id in target_ids:
+            async with self._lobby_reminder_lock(ch_id):
+                uids = self._lobby_reminder_users.get(ch_id)
+                if not uids or user_id not in uids:
+                    continue
+                uids.remove(user_id)
+                ch = guild.get_channel(ch_id)
+                if isinstance(ch, discord.TextChannel):
+                    q_state = self.channels.get(ch_id)
+                    is_next = bool(q_state and q_state.session.defer_ready_up)
+                    await self._sync_lobby_reminder_message_locked(
+                        ch, newly_added=None, is_next_queue=is_next
+                    )
+                elif not uids:
+                    self._lobby_reminder_users.pop(ch_id, None)
+                    existing = self._lobby_reminder_messages.pop(ch_id, None)
+                    if existing is not None:
+                        await self._try_delete_message(existing)
+
+    async def _clear_lobby_reminder(self, channel_id: int) -> None:
+        """Delete the channel's active Lobby VC reminder message (e.g. when queue fills)."""
+        async with self._lobby_reminder_lock(channel_id):
+            self._lobby_reminder_users.pop(channel_id, None)
+            existing = self._lobby_reminder_messages.pop(channel_id, None)
+            if existing is not None:
+                await self._try_delete_message(existing)
+
+    def _schedule_lobby_reminder(self, member: discord.Member) -> None:
+        guild = member.guild
+        user_id = member.id
+        lobby_id = self.config.lobby_voice_channel_id
+        if lobby_id is None:
+            return
+        self._cancel_lobby_reminder_task(guild.id, user_id)
+        key = (guild.id, user_id)
+
+        async def _runner() -> None:
+            try:
+                if self._lobby_reminder_delay > 0:
+                    await asyncio.sleep(self._lobby_reminder_delay)
+                latest = guild.get_member(user_id)
+                if (
+                    latest is None
+                    or latest.voice is None
+                    or latest.voice.channel is None
+                    or latest.voice.channel.id != lobby_id
+                ):
+                    return
+                resolved = self._resolve_lobby_reminder_queue(guild)
+                if resolved is None:
+                    return
+                channel, queue_state = resolved
+                async with queue_state.lock:
+                    if (
+                        queue_state.session.phase != PugPhase.QUEUE
+                        or len(queue_state.session.players)
+                        >= queue_state.session.max_players
+                    ):
+                        return
+                    if not self._is_eligible_for_lobby_reminder(
+                        guild.id, channel.id, queue_state, user_id
+                    ):
+                        return
+                    is_next_queue = queue_state.session.defer_ready_up
+
+                async with self._lobby_reminder_lock(channel.id):
+                    # Re-check eligibility & Lobby presence right before sending
+                    latest_again = guild.get_member(user_id)
+                    if (
+                        latest_again is None
+                        or latest_again.voice is None
+                        or latest_again.voice.channel is None
+                        or latest_again.voice.channel.id != lobby_id
+                    ):
+                        return
+                    if not self._is_eligible_for_lobby_reminder(
+                        guild.id, channel.id, queue_state, user_id
+                    ):
+                        return
+                    self._lobby_reminder_last_sent[key] = time.monotonic()
+                    uids = self._lobby_reminder_users.setdefault(channel.id, [])
+                    if user_id not in uids:
+                        uids.append(user_id)
+                    await self._sync_lobby_reminder_message_locked(
+                        channel,
+                        newly_added=user_id,
+                        is_next_queue=is_next_queue,
+                    )
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception(
+                    "Lobby queue reminder error for user %s in guild %s",
+                    user_id,
+                    guild.id,
+                )
+            finally:
+                if self._lobby_reminder_tasks.get(key) is asyncio.current_task():
+                    self._lobby_reminder_tasks.pop(key, None)
+
+        self._lobby_reminder_tasks[key] = asyncio.create_task(_runner())
+
     @commands.Cog.listener()
     async def on_voice_state_update(
         self,
@@ -493,6 +737,34 @@ class PugCog(commands.Cog):
         lobby_id = self.config.lobby_voice_channel_id
         if not lobby_id or before.channel == after.channel:
             return
+
+        if not getattr(member, "bot", False):
+            # Leaving Lobby VC -> cancel pending reminder and dismiss active reminder
+            if before.channel is not None and before.channel.id == lobby_id:
+                await self._dismiss_lobby_reminder_user(member.guild, member.id)
+            # Joining Lobby VC -> remind after delay unless returning from team VC or on cooldown
+            elif after.channel is not None and after.channel.id == lobby_id:
+                team_vc_ids = {
+                    vc_id
+                    for vc_id in (
+                        self.config.blu_voice_channel_id,
+                        self.config.red_voice_channel_id,
+                    )
+                    if vc_id is not None
+                }
+                returning_from_match = (
+                    before.channel is not None and before.channel.id in team_vc_ids
+                )
+                last = self._lobby_reminder_last_sent.get(
+                    (member.guild.id, member.id)
+                )
+                on_cooldown = (
+                    last is not None
+                    and (time.monotonic() - last) < self._lobby_reminder_cooldown
+                )
+                if not returning_from_match and not on_cooldown:
+                    self._schedule_lobby_reminder(member)
+
         if (
             before.channel is not None
             and before.channel.id == lobby_id
@@ -566,6 +838,12 @@ class PugCog(commands.Cog):
             if not task.done():
                 task.cancel()
         self._presence_tasks.clear()
+        for task in list(self._lobby_reminder_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._lobby_reminder_tasks.clear()
+        for ch_id in list(self._lobby_reminder_messages.keys()):
+            await self._clear_lobby_reminder(ch_id)
         seen: set[int] = set()
         for state in [*self.channels.values(), *self.live_matches.values()]:
             if id(state) in seen:
@@ -942,6 +1220,7 @@ class PugCog(commands.Cog):
                     state.view_phase = None
                     state.current_view = None
 
+        await self._clear_lobby_reminder(channel.id)
         if should_open_next:
             async with state.io_lock:
                 await self._clear_ping(state)
@@ -3129,6 +3408,7 @@ class PugCog(commands.Cog):
             return
 
         await self._ack_silent(interaction)
+        self._cancel_lobby_reminder_task(channel.guild.id, interaction.user.id)
         if phase_plan is not None:
             if phase_plan.phase == PugPhase.READY_UP:
                 await self._promote_to_ready_up_and_open_next_queue(
@@ -3138,6 +3418,9 @@ class PugCog(commands.Cog):
                 await self._apply_phase_io(channel, state, phase_plan)
         else:
             await self._trigger_coalesced_refresh(channel, state)
+            await self._dismiss_lobby_reminder_user(
+                channel.guild, interaction.user.id, channel_id=channel.id
+            )
 
     async def handle_leave(
         self, interaction: discord.Interaction, channel_id: int
