@@ -8,6 +8,7 @@ import discord
 from discord.ext import commands
 
 from tf2_pug_bot.bot.pug_cog import PugCog
+from tf2_pug_bot.bot.status_push import StatusPushCog
 from tf2_pug_bot.config import BotConfig
 from tf2_pug_bot.pug.history import PugHistoryStore
 from tf2_pug_bot.serveme.client import ServemeClient
@@ -38,7 +39,10 @@ class HighlanderPugBot(commands.Bot):
         )
         rcon = SourceRconClient()
         history = PugHistoryStore(self.config.history_file)
-        await self.add_cog(PugCog(self, self.config, serveme, rcon, history))
+        pugs = PugCog(self, self.config, serveme, rcon, history)
+        await self.add_cog(pugs)
+        if not self.config.dev_mode:
+            await self.add_cog(StatusPushCog(self, pugs))
         synced = await self.tree.sync()
         logger.info("Synced %d global application command(s).", len(synced))
 
