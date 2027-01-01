@@ -1074,3 +1074,80 @@ async def test_lobby_vc_queue_reminder_lifecycle_and_filters(
         assert channel.send_count == sends_before
     finally:
         await cog.cog_unload()
+
+
+async def test_sim_fill_produces_prod_like_roster_and_exercises_draft_pool_chunking(
+    tmp_path: Path,
+) -> None:
+    """`/pug sim_fill` generates prod-like class bans, Tadpoles, and Captain Banned sims."""
+    guild = StrictFakeGuild(with_class_emojis=True)
+    channel = guild.add_channel(
+        StrictFakeTextChannel(1583861873433120900, "pugbot", guild)
+    )
+    host = guild.add_member(
+        make_realistic_member(
+            210000000000000001,
+            "HostBill",
+            role_names=["Pug Hosts", "Experienced", "⛔scout", "⛔sniper"],
+            guild=guild,
+        )
+    )
+    cfg = BotConfig(
+        pug_channel_id=channel.id,
+        team_size=9,
+        dev_mode=True,
+        mock_serveme=True,
+        class_emoji_mode=True,
+        history_file=tmp_path / "history.json",
+        plans_file=tmp_path / "plans.json",
+    )
+    cog = PugCog(
+        bot=_make_bot_mock(guild),
+        config=cfg,
+        serveme=ServemeClient(api_key=""),
+        rcon=SourceRconClient(),
+        history=PugHistoryStore(cfg.history_file),
+    )
+
+    try:
+        await cog.open_new_queue(channel)
+        await cog.handle_join(StrictFakeInteraction(host, channel, guild), channel.id)
+
+        inter_sim = StrictFakeInteraction(host, channel, guild)
+        await cog.cmd_sim_fill.callback(cog, inter_sim)
+        assert inter_sim.acked_at is not None
+
+        state = cog.live_matches[channel.id]
+        sess = state.session
+        assert sess.phase == PugPhase.READY_UP
+        assert len(sess.players) == 18
+
+        sims = [p for uid, p in sess.players.items() if uid < 0]
+        assert len(sims) == 17
+        assert sum(1 for p in sims if p.is_tadpole) == 2
+        assert sum(1 for p in sims if p.is_captain_banned) == 1
+        assert sum(1 for p in sims if len(p.banned_classes) >= 2) >= 10
+
+        # Advance to DRAFT_PLAYER_PICK and confirm the sim roster genuinely triggers
+        # multi-field Pool (16) chunking (>1024 raw chars) while staying Discord-valid.
+        for uid in list(sess.players.keys()):
+            sess.mark_ready(uid)
+        assert sess.phase == PugPhase.CAPTAIN_VOLUNTEER
+        sess.finalize_captains()
+        assert sess.phase == PugPhase.CAPTAIN_CLASS_PICK
+        assert sess.blu.captain_id is not None and sess.red.captain_id is not None
+        sess.pick_captain_class(sess.blu.captain_id, TF2Class.SOLDIER)
+        sess.pick_captain_class(sess.red.captain_id, TF2Class.DEMOMAN)
+        assert sess.phase == PugPhase.DRAFT_PLAYER_PICK
+
+        emojis = resolve_class_emojis(guild, cfg)
+        draft_embed = build_pug_embed(sess, class_emojis=emojis)
+        validate_discord_embed(draft_embed)
+        pool_fields = [
+            f
+            for f in draft_embed.fields
+            if f.name == "Pool (16)" or f.name == "\u200b"
+        ]
+        assert len(pool_fields) >= 2
+    finally:
+        await cog.cog_unload()

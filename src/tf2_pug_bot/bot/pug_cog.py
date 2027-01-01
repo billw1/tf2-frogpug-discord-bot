@@ -4816,16 +4816,146 @@ class PugCog(commands.Cog):
                 )
                 return
 
-            sim_templates = [
-                ("Sim_BanScout", False, True, frozenset({TF2Class.SCOUT})),
-                ("Sim_Tadpole_1", True, False, frozenset()),
-                ("Sim_Player_3", False, False, frozenset()),
-                ("Sim_Tadpole_2", True, False, frozenset()),
+            # Realistic 9v9 roster templates matching prod role/class-ban density
+            # (display_name, is_tadpole, is_experienced, banned_classes, is_captain_banned)
+            sim_templates: list[
+                tuple[str, bool, bool, frozenset[TF2Class], bool]
+            ] = [
                 (
-                    "Sim_BanPyroDemo",
+                    "Sim_Exp_ScoutDemo",
                     False,
                     True,
-                    frozenset({TF2Class.PYRO, TF2Class.DEMOMAN}),
+                    frozenset({TF2Class.SCOUT, TF2Class.DEMOMAN, TF2Class.SNIPER}),
+                    False,
+                ),
+                ("Sim_Tadpole_One", True, False, frozenset(), False),
+                ("Sim_Regular_Three", False, False, frozenset({TF2Class.SOLDIER}), False),
+                ("Sim_Tadpole_Two", True, False, frozenset(), False),
+                (
+                    "Sim_CapBanned_05",
+                    False,
+                    True,
+                    frozenset({TF2Class.PYRO, TF2Class.DEMOMAN, TF2Class.HEAVY}),
+                    True,
+                ),
+                (
+                    "Sim_Exp_Sniper06",
+                    False,
+                    True,
+                    frozenset(
+                        {TF2Class.SNIPER, TF2Class.SCOUT, TF2Class.SOLDIER, TF2Class.SPY}
+                    ),
+                    False,
+                ),
+                (
+                    "Sim_Exp_Medic07",
+                    False,
+                    True,
+                    frozenset({TF2Class.MEDIC, TF2Class.PYRO, TF2Class.ENGINEER}),
+                    False,
+                ),
+                (
+                    "Sim_Exp_DemoSolly",
+                    False,
+                    True,
+                    frozenset(
+                        {
+                            TF2Class.DEMOMAN,
+                            TF2Class.SOLDIER,
+                            TF2Class.HEAVY,
+                            TF2Class.SNIPER,
+                        }
+                    ),
+                    False,
+                ),
+                ("Sim_Regular_09", False, False, frozenset(), False),
+                (
+                    "Sim_Exp_Flex10",
+                    False,
+                    True,
+                    frozenset(
+                        {
+                            TF2Class.SCOUT,
+                            TF2Class.PYRO,
+                            TF2Class.ENGINEER,
+                            TF2Class.MEDIC,
+                            TF2Class.SPY,
+                        }
+                    ),
+                    False,
+                ),
+                (
+                    "Sim_Exp_HeavyEngi",
+                    False,
+                    True,
+                    frozenset({TF2Class.HEAVY, TF2Class.ENGINEER, TF2Class.PYRO}),
+                    False,
+                ),
+                (
+                    "Sim_Exp_SpySniper",
+                    False,
+                    True,
+                    frozenset({TF2Class.SPY, TF2Class.SNIPER, TF2Class.SCOUT}),
+                    False,
+                ),
+                (
+                    "Sim_Regular_13",
+                    False,
+                    False,
+                    frozenset({TF2Class.PYRO, TF2Class.ENGINEER}),
+                    False,
+                ),
+                (
+                    "Sim_Exp_Combo14",
+                    False,
+                    True,
+                    frozenset(
+                        {
+                            TF2Class.DEMOMAN,
+                            TF2Class.HEAVY,
+                            TF2Class.MEDIC,
+                            TF2Class.PYRO,
+                        }
+                    ),
+                    False,
+                ),
+                (
+                    "Sim_Exp_Flank15",
+                    False,
+                    True,
+                    frozenset(
+                        {
+                            TF2Class.SCOUT,
+                            TF2Class.SOLDIER,
+                            TF2Class.ENGINEER,
+                            TF2Class.SPY,
+                        }
+                    ),
+                    False,
+                ),
+                (
+                    "Sim_Exp_AllMain16",
+                    False,
+                    True,
+                    frozenset(
+                        {
+                            TF2Class.SCOUT,
+                            TF2Class.SOLDIER,
+                            TF2Class.DEMOMAN,
+                            TF2Class.SNIPER,
+                            TF2Class.MEDIC,
+                        }
+                    ),
+                    False,
+                ),
+                (
+                    "Sim_Exp_Pocket17",
+                    False,
+                    True,
+                    frozenset(
+                        {TF2Class.SOLDIER, TF2Class.HEAVY, TF2Class.DEMOMAN}
+                    ),
+                    False,
                 ),
             ]
             live_state = self.live_matches.get(interaction.channel.id)
@@ -4839,13 +4969,15 @@ class PugCog(commands.Cog):
             prev_phase = session.phase
             for idx in range(needed):
                 if idx < len(sim_templates):
-                    name, is_tad, is_exp, bans = sim_templates[idx]
+                    name, is_tad, is_exp, bans, is_cap_banned = sim_templates[idx]
                 else:
-                    name, is_tad, is_exp, bans = (
-                        f"Sim_Player_{idx + 1}",
+                    fallback_bans = sim_templates[idx % len(sim_templates)][3]
+                    name, is_tad, is_exp, bans, is_cap_banned = (
+                        f"Sim_Exp_Extra_{idx + 1:02d}",
                         False,
                         True,
-                        frozenset(),
+                        fallback_bans,
+                        False,
                     )
                 session.add_player(
                     Player(
@@ -4854,6 +4986,7 @@ class PugCog(commands.Cog):
                         is_tadpole=is_tad,
                         is_experienced=is_exp,
                         banned_classes=bans,
+                        is_captain_banned=is_cap_banned,
                     )
                 )
                 used_ids.add(next_id)
