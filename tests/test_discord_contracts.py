@@ -1009,8 +1009,10 @@ async def test_lobby_vc_queue_reminder_lifecycle_and_filters(
         assert channel.send_count == 2
         rem_msg1 = channel.sent_messages[-1]
         assert rem_msg1.deleted is False
-        assert f"<@{alice.id}>" in rem_msg1.content
-        assert rem_msg1.content.startswith("👋")
+        assert (
+            rem_msg1.content
+            == f"👋 <@{alice.id}> join the queue above if you want to play!"
+        )
         assert rem_msg1.allowed_mentions is not None
         assert [u.id for u in rem_msg1.allowed_mentions.users] == [alice.id]
         # Stale-message detector cleans up leftover lobby reminders on restart

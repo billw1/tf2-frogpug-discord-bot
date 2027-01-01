@@ -567,10 +567,9 @@ class PugCog(commands.Cog):
             return
 
         mentions = ", ".join(f"<@{uid}>" for uid in user_ids)
-        suffix = "for the next PUG" if is_next_queue else "for the PUG"
+        queue_label = "next queue" if is_next_queue else "queue"
         content = (
-            f"👋 {mentions} — you're in Lobby VC! "
-            f"Click **Join** above to add up {suffix}."
+            f"👋 {mentions} join the {queue_label} above if you want to play!"
         )[:2000]
 
         if newly_added is not None:
