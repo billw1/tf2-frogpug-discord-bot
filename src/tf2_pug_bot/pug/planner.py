@@ -243,6 +243,7 @@ class PugPlan:
     scheduled_event_id: int | None = None
     started_slot_ts: list[int] = field(default_factory=list)
     fill_pinged_ids: list[int] = field(default_factory=list)
+    fill_ping_message_ids: list[int] = field(default_factory=list)
     last_fill_ping_at: int | None = None
     closed: bool = False
     created_at: int = field(default_factory=lambda: int(time.time()))
@@ -418,6 +419,27 @@ class PugPlan:
             return None
         best = max(future, key=lambda s: (len(s.rsvp_ids), -s.timestamp))
         return best if best.rsvp_ids else None
+
+    def close_open_slots(
+        self,
+        target_ts: int,
+        *,
+        max_deficit: int = 2,
+        now: float | None = None,
+    ) -> list[PlanSlot]:
+        """Return other non-empty, non-full open slots within `max_deficit` RSVPs of `target_ts`."""
+        target = self.get_slot(target_ts)
+        if target is None or not target.rsvp_ids:
+            return []
+        min_count = max(1, len(target.rsvp_ids) - max(0, max_deficit))
+        others = [
+            slot
+            for slot in self.open_slots(now)
+            if slot.timestamp != target_ts
+            and min_count <= len(slot.rsvp_ids) < self.max_players
+        ]
+        others.sort(key=lambda s: (-len(s.rsvp_ids), s.timestamp))
+        return others
 
     def announced_slot(self) -> PlanSlot | None:
         if self.announced_slot_ts is None:
@@ -664,6 +686,7 @@ class PugPlan:
             "scheduled_event_id": self.scheduled_event_id,
             "started_slot_ts": list(self.started_slot_ts),
             "fill_pinged_ids": list(self.fill_pinged_ids),
+            "fill_ping_message_ids": list(self.fill_ping_message_ids),
             "last_fill_ping_at": self.last_fill_ping_at,
             "closed": self.closed,
             "created_at": self.created_at,
@@ -683,6 +706,10 @@ class PugPlan:
         started_slot_ts = list(dict.fromkeys(int(ts) for ts in raw_started))
         raw_fill_pinged = data.get("fill_pinged_ids", [])
         fill_pinged_ids = list(dict.fromkeys(int(uid) for uid in raw_fill_pinged))
+        raw_fill_msg_ids = data.get("fill_ping_message_ids", [])
+        fill_ping_message_ids = list(
+            dict.fromkeys(int(mid) for mid in raw_fill_msg_ids)
+        )
         return cls(
             plan_id=str(data["plan_id"]),
             guild_id=int(data["guild_id"]),
@@ -736,6 +763,7 @@ class PugPlan:
             ),
             started_slot_ts=started_slot_ts,
             fill_pinged_ids=fill_pinged_ids,
+            fill_ping_message_ids=fill_ping_message_ids,
             last_fill_ping_at=(
                 int(data["last_fill_ping_at"])
                 if data.get("last_fill_ping_at") is not None

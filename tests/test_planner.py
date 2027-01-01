@@ -336,3 +336,59 @@ def test_nearby_available_players_and_slot_time_list_formatting() -> None:
     )
 
 
+def test_close_open_slots_and_fill_ping_message_id_persistence(tmp_path: Path) -> None:
+    s6, s7, s8, s9, s10 = 20_000, 23_600, 27_200, 30_800, 34_400
+    now = s6 - 3600
+    store_path = tmp_path / "plans.json"
+    store = PugPlanStore(store_path)
+    plan = PugPlan.create(
+        guild_id=1,
+        channel_id=10,
+        creator_id=99,
+        slot_timestamps=[s6, s7, s8, s9, s10],
+        max_players=18,
+        min_rsvps=14,
+        confident_rsvps=18,
+        now=now,
+    )
+
+    # 7pm = 12 (best), 8pm = 11 (-1), 6pm = 10 (-2), 9pm = 9 (-3 excluded), 10pm = 0 (excluded)
+    for uid in range(1, 13):
+        plan.toggle_rsvp(uid, s7, now=now)
+    for uid in range(1, 12):
+        plan.toggle_rsvp(uid, s8, now=now)
+    for uid in range(1, 11):
+        plan.toggle_rsvp(uid, s6, now=now)
+    for uid in range(1, 10):
+        plan.toggle_rsvp(uid, s9, now=now)
+
+    best = plan.leading_open_slot(now=now)
+    assert best is not None and best.timestamp == s7
+
+    close = plan.close_open_slots(s7, max_deficit=2, now=now)
+    # Sorted by highest RSVPs first, then earliest timestamp
+    assert [s.timestamp for s in close] == [s8, s6]
+
+    # Small counts never include empty 0-vote slots
+    small_plan = PugPlan.create(
+        guild_id=1,
+        channel_id=10,
+        creator_id=99,
+        slot_timestamps=[s6, s7, s8],
+        max_players=18,
+        min_rsvps=14,
+        now=now,
+    )
+    small_plan.toggle_rsvp(1, s6, now=now)
+    small_plan.toggle_rsvp(2, s6, now=now)
+    small_plan.toggle_rsvp(1, s7, now=now)
+    assert [s.timestamp for s in small_plan.close_open_slots(s6, max_deficit=2, now=now)] == [s7]
+
+    # Persist & reload fill_ping_message_ids
+    plan.fill_ping_message_ids = [111, 222]
+    store.save_plan(plan)
+    reloaded = PugPlanStore(store_path).get(plan.plan_id)
+    assert reloaded is not None
+    assert reloaded.fill_ping_message_ids == [111, 222]
+
+
