@@ -143,6 +143,7 @@ def is_stale_pug_message(msg: discord.Message, bot_user_id: int) -> bool:
             bool(msg.components)
             or content.startswith(_PING_PREFIXES)
             or "**your turn**" in content
+            or "above if you want to play!" in content
         )
     title = msg.embeds[0].title or ""
     if title.startswith(("🏁 Finished", "🏁 PUG Finished", PLAN_EMBED_TITLE_PREFIX)):
@@ -569,7 +570,7 @@ class PugCog(commands.Cog):
         mentions = ", ".join(f"<@{uid}>" for uid in user_ids)
         queue_label = "next queue" if is_next_queue else "queue"
         content = (
-            f"👋 {mentions} join the {queue_label} above if you want to play!"
+            f"{mentions} join the {queue_label} above if you want to play!"
         )[:2000]
 
         if newly_added is not None:
