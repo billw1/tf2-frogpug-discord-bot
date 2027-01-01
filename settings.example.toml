@@ -127,3 +127,12 @@ reminder_before_minutes = 15
 fill_ping_cooldown_minutes = 15
 # Window (minutes before/after now) to directly ping matching poll players on queue "Ping for Fills" (0 = disabled)
 fill_match_window_minutes = 45
+
+[tf2esports]
+# Post live queue count and active map to tf2esports.com every 30s (always disabled when dev_mode = true)
+enabled = true
+# Optional explicit Discord invite URL (e.g. a #welcome/#rules invite).
+# Leave blank to use the server's vanity URL, or auto-create a permanent invite in the PUG channel.
+invite_url = ""
+region = "AU"
+format = "Highlander"

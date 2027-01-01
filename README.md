@@ -109,6 +109,7 @@ flowchart TD
     3. **RCON `status` empty-server fallback** after the start grace period.
   - Keeps the server alive between PUGs for RCON reuse (`exec` + `changelevel`) when `reuse_server = true`, or releases it automatically when `reuse_server = false`, then immediately reopens the queue.
 - **Custom TF2 Class Emojis:** Enable `class_emoji_mode = true` in `settings.toml` to render custom server emojis (`:scout:`, `:soldier:`, `:pyro:`, `:demo:`, `:heavy:`, `:engi:`, `:medic:`, `:sniper:`, `:spy:`) in rosters, draft hints, and dropdowns.
+- **`tf2esports.com` Live PUG Listing:** Posts the configured PUG channel's queue count, phase, and live map to `tf2esports.com` every 30s (no player names, server IPs, or passwords). Enabled by default when `dev_mode = false` and configurable under `[tf2esports]` in `settings.toml` (`enabled`, optional `invite_url`, `region`, `format`).
 
 ## Slash Commands & Roles
 
@@ -156,6 +157,7 @@ Role names and prefixes are configurable under `[roles]` in `settings.toml`:
    - `Move Members` (for Lobby ↔ BLU/RED VC auto-move)
    - `Manage Channels` / `Set Voice Channel Status` (for live Lobby VC status subtitles)
    - `Manage Events` / `Create Events` (for auto-managed live Discord Scheduled Events)
+   - `Create Instant Invite` (optional — for `tf2esports.com` listing when no vanity URL or `[tf2esports].invite_url` is set)
 5. Invite the bot to your server.
 
 ### 2. Get your `au.serveme.tf` API Key

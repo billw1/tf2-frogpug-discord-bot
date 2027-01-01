@@ -177,3 +177,36 @@ fill_ping_cooldown_minutes = 10
     ann_cfg = BotConfig.load(env_path=env_file, settings_path=ann_file)
     assert ann_cfg.announcements_channel_id == 777888999
     assert ann_cfg.effective_announcements_channel_id == 777888999
+
+
+def test_load_tf2esports_settings(tmp_path: Path, monkeypatch) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("DISCORD_TOKEN=tok\n", encoding="utf-8")
+
+    monkeypatch.delenv("TF2ESPORTS_ENABLED", raising=False)
+    monkeypatch.delenv("TF2ESPORTS_INVITE_URL", raising=False)
+    monkeypatch.delenv("TF2ESPORTS_REGION", raising=False)
+    monkeypatch.delenv("TF2ESPORTS_FORMAT", raising=False)
+
+    defaults = BotConfig.load(env_path=env_file, settings_path=tmp_path / "missing.toml")
+    assert defaults.tf2esports_enabled is True
+    assert defaults.tf2esports_invite_url == ""
+    assert defaults.tf2esports_region == "AU"
+    assert defaults.tf2esports_format == "Highlander"
+
+    settings_file = tmp_path / "settings.toml"
+    settings_file.write_text(
+        """
+[tf2esports]
+enabled = false
+invite_url = "https://discord.gg/frogpug"
+region = "NA"
+format = "6v6"
+""".strip(),
+        encoding="utf-8",
+    )
+    cfg = BotConfig.load(env_path=env_file, settings_path=settings_file)
+    assert cfg.tf2esports_enabled is False
+    assert cfg.tf2esports_invite_url == "https://discord.gg/frogpug"
+    assert cfg.tf2esports_region == "NA"
+    assert cfg.tf2esports_format == "6v6"

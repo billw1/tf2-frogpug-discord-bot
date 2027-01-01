@@ -189,6 +189,11 @@ class BotConfig:
     planner_fill_ping_cooldown_minutes: int = 15
     planner_fill_match_window_minutes: int = 45
 
+    tf2esports_enabled: bool = True
+    tf2esports_invite_url: str = ""
+    tf2esports_region: str = "AU"
+    tf2esports_format: str = "Highlander"
+
     @property
     def effective_announcements_channel_id(self) -> int | None:
         """Return `#pug-announcements` channel ID, falling back to legacy `plan_channel_id`."""
@@ -548,6 +553,40 @@ class BotConfig:
                     "PLANNER_FILL_MATCH_WINDOW_MINUTES",
                     45,
                 ),
+            ),
+            tf2esports_enabled=_pick_bool(
+                toml_data,
+                "tf2esports",
+                "enabled",
+                "TF2ESPORTS_ENABLED",
+                True,
+            ),
+            tf2esports_invite_url=_pick_str(
+                toml_data,
+                "tf2esports",
+                "invite_url",
+                "TF2ESPORTS_INVITE_URL",
+                "",
+            ),
+            tf2esports_region=(
+                _pick_str(
+                    toml_data,
+                    "tf2esports",
+                    "region",
+                    "TF2ESPORTS_REGION",
+                    "AU",
+                )
+                or "AU"
+            ),
+            tf2esports_format=(
+                _pick_str(
+                    toml_data,
+                    "tf2esports",
+                    "format",
+                    "TF2ESPORTS_FORMAT",
+                    "Highlander",
+                )
+                or "Highlander"
             ),
         )
 

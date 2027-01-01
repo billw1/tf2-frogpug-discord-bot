@@ -64,7 +64,7 @@ class HighlanderPugBot(commands.Bot):
         planner.register_persistent_views()
         pugs = PugCog(self, self.config, serveme, rcon, history, planner=planner)
         await self.add_cog(pugs)
-        if not self.config.dev_mode:
+        if self.config.tf2esports_enabled and not self.config.dev_mode:
             await self.add_cog(StatusPushCog(self, pugs))
         synced = await self.tree.sync()
         logger.info("Synced %d global application command(s).", len(synced))
