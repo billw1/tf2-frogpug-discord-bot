@@ -68,15 +68,6 @@ def _chunk_lines(
     return chunks
 
 
-def _chunks_embed_cost(
-    chunks: list[str], first_name: str, cont_name: str = "\u200b"
-) -> int:
-    return sum(
-        len(first_name if idx == 0 else cont_name) + len(chunk)
-        for idx, chunk in enumerate(chunks)
-    )
-
-
 def _add_chunked_field(
     embed: discord.Embed,
     name: str,
@@ -100,22 +91,60 @@ def _add_chunked_field(
         )
 
 
-def _build_draft_pool_chunks(
+def draft_pool_sort_key(player: Player, session: PugSession) -> int:
+    """Return rough draft priority bucket for pool display and dropdown ordering.
+
+    Restricted: Tadpoles -> Prev Meds -> Experienced -> Regular.
+    Unrestricted: Prev Meds -> Experienced -> Regular -> Tadpoles.
+    """
+    if session.mode == PugMode.RESTRICTED:
+        if player.is_tadpole:
+            return 0
+        if session.is_med_immune(player.user_id):
+            return 1
+        if player.is_experienced:
+            return 2
+        return 3
+    if session.is_med_immune(player.user_id):
+        return 0
+    if player.is_tadpole:
+        return 3
+    if player.is_experienced:
+        return 1
+    return 2
+
+
+def ordered_draft_pool_ids(session: PugSession) -> list[int]:
+    """Return `session.unpicked_ids` stably ordered by rough draft priority."""
+    return sorted(
+        session.unpicked_ids,
+        key=lambda uid: draft_pool_sort_key(session.players[uid], session),
+    )
+
+
+def _build_draft_pool_embed(
     session: PugSession,
     *,
-    pool_name: str,
     class_emojis: Mapping[TF2Class, str] | None,
     max_total_chars: int,
-    max_fields: int,
-    continuation_name: str = "\u200b",
-) -> list[str]:
-    """Build Draft Pool field chunks guaranteed to fit Discord's 1024/field and 6000/embed limits."""
-    if (
-        not session.unpicked_ids
-        or max_fields <= 0
-        or max_total_chars <= len(pool_name) + 1
-    ):
-        return []
+    footer_text: str | None = None,
+) -> discord.Embed | None:
+    """Build the 2nd Draft embed (`Pool (N)`) using Embed `description` (4,096-char limit)."""
+    ordered_ids = ordered_draft_pool_ids(session)
+    if not ordered_ids:
+        return None
+
+    pool_title = f"Pool ({len(ordered_ids)})"
+    truncated_footer = (
+        _truncate_text(footer_text, EMBED_FOOTER_LIMIT) if footer_text else None
+    )
+    footer_len = len(truncated_footer) if truncated_footer else 0
+    desc_budget = min(
+        EMBED_DESCRIPTION_LIMIT,
+        max(0, max_total_chars - len(pool_title) - footer_len),
+    )
+    if desc_budget <= 0:
+        return None
 
     candidates: list[tuple[bool, Mapping[TF2Class, str] | None]] = []
     if class_emojis:
@@ -123,6 +152,7 @@ def _build_draft_pool_chunks(
     candidates.append((True, None))
     candidates.append((False, None))
 
+    chosen_desc: str | None = None
     for show_hints, emojis in candidates:
         lines = [
             _format_player_tag(
@@ -131,34 +161,28 @@ def _build_draft_pool_chunks(
                 show_draft_hints=show_hints,
                 class_emojis=emojis,
             )
-            for uid in session.unpicked_ids
+            for uid in ordered_ids
         ]
-        chunks = _chunk_lines(lines, max_len=EMBED_FIELD_VALUE_LIMIT)
-        if (
-            len(chunks) <= max_fields
-            and _chunks_embed_cost(chunks, pool_name, continuation_name)
-            <= max_total_chars
-        ):
-            return chunks
+        candidate = "\n".join(lines)
+        if len(candidate) <= desc_budget:
+            chosen_desc = candidate
+            break
 
-    compact_lines = [
-        _format_player_tag(session.players[uid], session, show_draft_hints=False)
-        for uid in session.unpicked_ids
-    ]
-    chunks = _chunk_lines(compact_lines, max_len=EMBED_FIELD_VALUE_LIMIT)[:max_fields]
-    fitted: list[str] = []
-    remaining = max_total_chars
-    for idx, chunk in enumerate(chunks):
-        fname = pool_name if idx == 0 else continuation_name
-        avail = remaining - len(fname)
-        if avail <= 0:
-            break
-        trimmed = _truncate_text(chunk, min(EMBED_FIELD_VALUE_LIMIT, avail))
-        if not trimmed:
-            break
-        fitted.append(trimmed)
-        remaining -= len(fname) + len(trimmed)
-    return fitted
+    if chosen_desc is None:
+        compact_lines = [
+            _format_player_tag(session.players[uid], session, show_draft_hints=False)
+            for uid in ordered_ids
+        ]
+        chosen_desc = _truncate_text("\n".join(compact_lines), desc_budget)
+
+    pool_embed = discord.Embed(
+        title=pool_title,
+        description=chosen_desc,
+        color=discord.Color.blurple(),
+    )
+    if truncated_footer:
+        pool_embed.set_footer(text=truncated_footer)
+    return pool_embed
 
 
 def resolve_class_emojis(
@@ -418,7 +442,7 @@ def format_map_vote_result_summary(result: MapVoteResult) -> str:
     )
 
 
-def build_pug_embed(
+def build_pug_embeds(
     session: PugSession,
     *,
     deadline_ts: int | None = None,
@@ -431,10 +455,16 @@ def build_pug_embed(
     map_grid_attachment: str | None = None,
     active_is_live: bool = True,
     plan_notice: str | None = None,
-) -> discord.Embed:
-    """Build the live status embed for the current PUG phase."""
+) -> list[discord.Embed]:
+    """Build the Discord embed list for the current PUG phase.
+
+    During Draft with unpicked players, returns `[draft_embed, pool_embed]` so
+    `Pool (N)` uses Embed 2's 4,096-character description (zero field splits).
+    All other phases return `[embed]`.
+    """
     timer = format_timer_bar(deadline_ts, total_seconds)
     footer_text = status_note
+    extra_embeds: list[discord.Embed] = []
 
     if session.phase == PugPhase.QUEUE:
         if session.is_queue_waiting:
@@ -616,25 +646,21 @@ def build_pug_embed(
                 )
 
         if session.unpicked_ids:
-            footer_len = (
-                len(_truncate_text(footer_text, EMBED_FOOTER_LIMIT))
-                if footer_text
-                else 0
-            )
-            pool_name = f"Pool ({len(session.unpicked_ids)})"
-            pool_chunks = _build_draft_pool_chunks(
-                session,
-                pool_name=pool_name,
-                class_emojis=class_emojis,
-                max_total_chars=EMBED_TOTAL_LIMIT - len(embed) - footer_len,
-                max_fields=EMBED_MAX_FIELDS - len(embed.fields),
-            )
-            for idx, chunk in enumerate(pool_chunks):
-                embed.add_field(
-                    name=pool_name if idx == 0 else "\u200b",
-                    value=chunk,
-                    inline=False,
+            if embed.title and len(embed.title) > EMBED_TITLE_LIMIT:
+                embed.title = _truncate_text(embed.title, EMBED_TITLE_LIMIT)
+            if embed.description and len(embed.description) > EMBED_DESCRIPTION_LIMIT:
+                embed.description = _truncate_text(
+                    embed.description, EMBED_DESCRIPTION_LIMIT
                 )
+            pool_embed = _build_draft_pool_embed(
+                session,
+                class_emojis=class_emojis,
+                max_total_chars=EMBED_TOTAL_LIMIT - len(embed),
+                footer_text=footer_text,
+            )
+            if pool_embed is not None:
+                extra_embeds.append(pool_embed)
+                footer_text = None
 
     elif session.phase == PugPhase.MAP_VOTE:
         voted_count = len(session.map_votes)
@@ -742,7 +768,37 @@ def build_pug_embed(
         )
     if footer_text:
         embed.set_footer(text=_truncate_text(footer_text, EMBED_FOOTER_LIMIT))
-    return embed
+    return [embed, *extra_embeds]
+
+
+def build_pug_embed(
+    session: PugSession,
+    *,
+    deadline_ts: int | None = None,
+    total_seconds: int | None = None,
+    captain_override_unlocked: bool = False,
+    status_note: str | None = None,
+    reused_server: bool = False,
+    dm_connect: bool = False,
+    class_emojis: Mapping[TF2Class, str] | None = None,
+    map_grid_attachment: str | None = None,
+    active_is_live: bool = True,
+    plan_notice: str | None = None,
+) -> discord.Embed:
+    """Build the primary live status embed for the current PUG phase."""
+    return build_pug_embeds(
+        session,
+        deadline_ts=deadline_ts,
+        total_seconds=total_seconds,
+        captain_override_unlocked=captain_override_unlocked,
+        status_note=status_note,
+        reused_server=reused_server,
+        dm_connect=dm_connect,
+        class_emojis=class_emojis,
+        map_grid_attachment=map_grid_attachment,
+        active_is_live=active_is_live,
+        plan_notice=plan_notice,
+    )[0]
 
 
 def build_finished_embed(

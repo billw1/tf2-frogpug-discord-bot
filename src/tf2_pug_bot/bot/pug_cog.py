@@ -17,6 +17,7 @@ from discord.ext import commands
 from tf2_pug_bot.bot.embeds import (
     build_finished_embed,
     build_pug_embed,
+    build_pug_embeds,
     format_multiplier_tag,
     resolve_class_emojis,
 )
@@ -1439,7 +1440,7 @@ class PugCog(commands.Cog):
             if state.session.phase == PugPhase.QUEUE
             else None
         )
-        embed = build_pug_embed(
+        embeds = build_pug_embeds(
             state.session,
             deadline_ts=state.deadline_ts,
             total_seconds=state.phase_total_seconds,
@@ -1452,10 +1453,13 @@ class PugCog(commands.Cog):
             active_is_live=self._active_pug_is_live(channel.id),
             plan_notice=plan_notice,
         )
-        # Timer-only updates edit just the embed so open dropdowns/buttons are never disturbed
+        embed_kwargs: dict[str, object] = (
+            {"embeds": embeds} if len(embeds) > 1 else {"embed": embeds[0]}
+        )
+        # Timer-only updates edit just the embed(s) so open dropdowns/buttons are never disturbed
         if keep_view and state.message is not None:
             try:
-                await state.message.edit(embed=embed)
+                await state.message.edit(**embed_kwargs)
                 state.last_edit_monotonic = time.monotonic()
                 return
             except discord.HTTPException as exc:
@@ -1489,7 +1493,7 @@ class PugCog(commands.Cog):
                 if grid_file is not None:
                     await state.message.edit(
                         content=None,
-                        embed=embed,
+                        **embed_kwargs,
                         view=view,
                         attachments=[grid_file],
                     )
@@ -1498,14 +1502,16 @@ class PugCog(commands.Cog):
                 elif state.message_has_attachments and not want_result_banner:
                     await state.message.edit(
                         content=None,
-                        embed=embed,
+                        **embed_kwargs,
                         view=view,
                         attachments=[],
                     )
                     state.message_has_attachments = False
                     state.result_banner_attached = False
                 else:
-                    await state.message.edit(content=None, embed=embed, view=view)
+                    await state.message.edit(
+                        content=None, **embed_kwargs, view=view
+                    )
                 state.last_edit_monotonic = time.monotonic()
                 self._schedule_presence_sync(
                     channel,
@@ -1521,11 +1527,13 @@ class PugCog(commands.Cog):
                     )
 
         if grid_file is not None:
-            state.message = await channel.send(embed=embed, view=view, file=grid_file)
+            state.message = await channel.send(
+                **embed_kwargs, view=view, file=grid_file
+            )
             state.message_has_attachments = True
             state.result_banner_attached = want_result_banner
         else:
-            state.message = await channel.send(embed=embed, view=view)
+            state.message = await channel.send(**embed_kwargs, view=view)
             state.message_has_attachments = False
             state.result_banner_attached = False
         state.message_is_v2 = False

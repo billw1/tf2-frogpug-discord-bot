@@ -10,6 +10,7 @@ from tf2_pug_bot.bot.embeds import (
     _class_label,
     _mode_badge,
     _truncate_text,
+    draft_pool_sort_key,
     format_draft_class_hints,
     format_timer_bar,
 )
@@ -205,8 +206,11 @@ class _DraftPlayerSelect(discord.ui.Select):
         self, cog: PugCog, channel_id: int, session: PugSession
     ) -> None:
         tier_label, eligible = session.eligible_draft_players()
+        ordered_eligible = sorted(
+            eligible, key=lambda p: draft_pool_sort_key(p, session)
+        )
         options = []
-        for p in eligible[:25]:
+        for p in ordered_eligible[:25]:
             tags: list[str] = []
             if p.is_tadpole:
                 tags.append("🐸 Tadpole")

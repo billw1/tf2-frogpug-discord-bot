@@ -30,6 +30,7 @@ from discord_fakes import (
 from tf2_pug_bot.bot.embeds import (
     build_finished_embed,
     build_pug_embed,
+    build_pug_embeds,
     resolve_class_emojis,
 )
 from tf2_pug_bot.bot.planner_manager import PlanManager
@@ -280,13 +281,12 @@ async def test_full_9v9_prod_lifecycle_end_to_end_under_strict_discord_contracts
         )
         assert live_state.session.phase == PugPhase.DRAFT_PLAYER_PICK
         assert live_state.message is not None
+        assert len(live_state.message.embeds) == 2
         assert live_state.message.embeds[0].title == "Draft — 🔒 Restricted"
-        pool_fields = [
-            f
-            for f in live_state.message.embeds[0].fields
-            if f.name.startswith("Pool (") or f.name == "\u200b"
-        ]
-        assert len(pool_fields) >= 2  # Split cleanly instead of failing 1024-char limit
+        assert live_state.message.embeds[1].title == "Pool (16)"
+        assert live_state.message.embeds[1].fields == []
+        pool_desc = live_state.message.embeds[1].description or ""
+        assert 1024 < len(pool_desc) <= 4096
 
         # 7. Drive all 16 draft picks + class picks through PugCog handlers
         steps = 0
@@ -779,7 +779,7 @@ def test_all_pug_phases_and_views_worst_case_fuzz_respect_discord_contracts(
                     sdr_stv_connect="connect 162.254.199.22:42809; password tv",
                 )
 
-        embed = build_pug_embed(
+        embeds = build_pug_embeds(
             sess,
             deadline_ts=now_ts,
             total_seconds=120,
@@ -787,7 +787,9 @@ def test_all_pug_phases_and_views_worst_case_fuzz_respect_discord_contracts(
             class_emojis=class_emojis,
             plan_notice="📅 **Next PUG:** Tonight 8:00 PM AEDT — 18/18 RSVPs",
         )
-        validate_discord_embed(embed)
+        for em in embeds:
+            validate_discord_embed(em)
+        assert sum(len(em) for em in embeds) <= 6000
 
         view = build_view_for_phase(
             cog, 1234567890, sess, class_emojis=class_emojis
@@ -1141,13 +1143,12 @@ async def test_sim_fill_produces_prod_like_roster_and_exercises_draft_pool_chunk
         assert sess.phase == PugPhase.DRAFT_PLAYER_PICK
 
         emojis = resolve_class_emojis(guild, cfg)
-        draft_embed = build_pug_embed(sess, class_emojis=emojis)
-        validate_discord_embed(draft_embed)
-        pool_fields = [
-            f
-            for f in draft_embed.fields
-            if f.name == "Pool (16)" or f.name == "\u200b"
-        ]
-        assert len(pool_fields) >= 2
+        draft_embeds = build_pug_embeds(sess, class_emojis=emojis)
+        assert len(draft_embeds) == 2
+        for em in draft_embeds:
+            validate_discord_embed(em)
+        assert sum(len(em) for em in draft_embeds) <= 6000
+        assert draft_embeds[1].title == "Pool (16)"
+        assert 1024 < len(draft_embeds[1].description or "") <= 4096
     finally:
         await cog.cog_unload()

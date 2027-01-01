@@ -2757,12 +2757,14 @@ def _assert_valid_discord_embed(embed) -> None:
         assert 1 <= len(field.value) <= 1024
 
 
-def test_draft_pool_splits_across_fields_when_over_1024_chars_with_class_emojis() -> None:
-    from tf2_pug_bot.bot.embeds import build_pug_embed
+def test_draft_pool_uses_second_embed_description_and_draft_order_sorting() -> None:
+    from tf2_pug_bot.bot.embeds import build_pug_embeds
+    from tf2_pug_bot.bot.views import DraftPlayerView
     from tf2_pug_bot.pug.models import Player, PugMode, PugPhase, TF2Class
 
     emojis = _make_realistic_class_emojis()
-    session = PugSession(team_size=9)
+    med_uid = 200000000000000004
+    session = PugSession(team_size=9, prev_med_ids=frozenset({med_uid}))
     session.mode = PugMode.RESTRICTED
     session.phase = PugPhase.DRAFT_PLAYER_PICK
 
@@ -2775,51 +2777,76 @@ def test_draft_pool_splits_across_fields_when_over_1024_chars_with_class_emojis(
     session.blu.roster[TF2Class.SOLDIER] = cap_blu
     session.red.roster[TF2Class.DEMOMAN] = cap_red
 
-    # 16 unpicked players, most with 4 class ban roles (realistic prod 9v9)
+    # Deliberately mix join order: Regular, Experienced, Prev Med, Tadpoles
     bans = frozenset(
         {TF2Class.SCOUT, TF2Class.PYRO, TF2Class.HEAVY, TF2Class.SNIPER}
     )
+    reg_uid = 200000000000000000
+    exp_uid = 200000000000000001
+    tad1_uid = 200000000000000014
+    tad2_uid = 200000000000000015
     for i in range(16):
         uid = 200000000000000000 + i
+        is_tad = uid in (tad1_uid, tad2_uid)
+        is_reg = uid == reg_uid
         player = Player(
             uid,
             f"Player{i}",
-            is_tadpole=(i < 2),
-            is_experienced=(i >= 2),
-            banned_classes=frozenset() if i < 2 else bans,
+            is_tadpole=is_tad,
+            is_experienced=(not is_tad and not is_reg),
+            banned_classes=frozenset() if is_tad else bans,
         )
         session.players[uid] = player
         session.unpicked_ids.append(uid)
 
-    embed = build_pug_embed(session, class_emojis=emojis)
-    _assert_valid_discord_embed(embed)
+    embeds = build_pug_embeds(session, class_emojis=emojis)
+    assert len(embeds) == 2
+    for em in embeds:
+        _assert_valid_discord_embed(em)
+    assert sum(len(em) for em in embeds) <= 6000
 
-    pool_fields = [
-        f for f in embed.fields if f.name == "Pool (16)" or f.name == "\u200b"
-    ]
-    # Must split into multiple <=1024 fields while preserving every player and custom emoji
-    assert len(pool_fields) >= 2
-    assert pool_fields[0].name == "Pool (16)"
-    assert all(f.name == "\u200b" for f in pool_fields[1:])
-    combined_pool = "\n".join(f.value for f in pool_fields)
+    draft_embed, pool_embed = embeds
+    assert draft_embed.title == "Draft — 🔒 Restricted"
+    assert all(not f.name.startswith("Pool") for f in draft_embed.fields)
+    assert pool_embed.title == "Pool (16)"
+    assert pool_embed.fields == []
+    pool_desc = pool_embed.description or ""
+    assert len(pool_desc) > 1024  # Would have crashed old single-field layout!
+    assert len(pool_desc) <= 4096
     for uid in session.unpicked_ids:
-        assert f"<@{uid}>" in combined_pool
-    assert emojis[TF2Class.SNIPER] in combined_pool
+        assert f"<@{uid}>" in pool_desc
+    assert emojis[TF2Class.SNIPER] in pool_desc
 
-    # Small pool still renders as a single Pool field without continuation fields
-    session.unpicked_ids = session.unpicked_ids[:2]
-    small_embed = build_pug_embed(session, class_emojis=emojis)
-    _assert_valid_discord_embed(small_embed)
-    assert [f.name for f in small_embed.fields].count("Pool (2)") == 1
-    assert "\u200b" not in [f.name for f in small_embed.fields]
+    # Restricted order: Tadpoles -> Prev Med -> Experienced -> Regular
+    lines = pool_desc.splitlines()
+    idx_of = lambda u: next(i for i, ln in enumerate(lines) if f"<@{u}>" in ln)
+    assert idx_of(tad1_uid) < idx_of(med_uid) < idx_of(exp_uid) < idx_of(reg_uid)
+
+    # Unrestricted order: Prev Med -> Experienced -> Regular -> Tadpoles (Tadpoles LAST!)
+    session.mode = PugMode.UNRESTRICTED
+    unres_embeds = build_pug_embeds(session, class_emojis=emojis)
+    unres_lines = (unres_embeds[1].description or "").splitlines()
+    u_idx = lambda u: next(i for i, ln in enumerate(unres_lines) if f"<@{u}>" in ln)
+    assert u_idx(med_uid) < u_idx(exp_uid) < u_idx(reg_uid) < u_idx(tad1_uid)
+    assert u_idx(reg_uid) < u_idx(tad2_uid)
+
+    # Dropdown matches the same draft order when selecting from remaining players
+    session.prev_med_ids = frozenset()
+    dpv = DraftPlayerView(MagicMock(), 42, session)
+    opt_ids = [int(opt.value) for opt in dpv.children[0].options]
+    assert opt_ids.index(exp_uid) < opt_ids.index(reg_uid) < opt_ids.index(tad1_uid)
+
+    # Empty pool -> single embed only
+    session.unpicked_ids = []
+    assert len(build_pug_embeds(session, class_emojis=emojis)) == 1
 
 
 def test_draft_pool_falls_back_to_text_hints_when_emojis_exceed_6000_embed_limit() -> None:
-    from tf2_pug_bot.bot.embeds import build_pug_embed
+    from tf2_pug_bot.bot.embeds import build_pug_embeds
     from tf2_pug_bot.pug.models import Player, PugMode, PugPhase, TF2Class
 
     # Long emoji names + all 9 banned classes on all 16 unpicked players ->
-    # raw emoji pool alone would exceed Discord's 6,000-char total embed limit.
+    # raw emoji pool alone would exceed Discord's 4,096 desc / 6,000 combined embed limit.
     emojis = _make_realistic_class_emojis(prefix="tf2_highlander_class_")
     session = PugSession(team_size=9)
     session.mode = PugMode.UNRESTRICTED
@@ -2845,19 +2872,18 @@ def test_draft_pool_falls_back_to_text_hints_when_emojis_exceed_6000_embed_limit
         )
         session.unpicked_ids.append(uid)
 
-    embed = build_pug_embed(session, class_emojis=emojis)
-    _assert_valid_discord_embed(embed)
+    embeds = build_pug_embeds(session, class_emojis=emojis)
+    assert len(embeds) == 2
+    for em in embeds:
+        _assert_valid_discord_embed(em)
+    assert sum(len(em) for em in embeds) <= 6000
 
-    pool_fields = [
-        f for f in embed.fields if f.name == "Pool (16)" or f.name == "\u200b"
-    ]
-    assert len(pool_fields) >= 2
-    combined_pool = "\n".join(f.value for f in pool_fields)
+    pool_desc = embeds[1].description or ""
     for uid in session.unpicked_ids:
-        assert f"<@{uid}>" in combined_pool
+        assert f"<@{uid}>" in pool_desc
     # Degraded cleanly from custom emojis to text class names so all hints still fit
-    assert "⭐" in combined_pool
-    assert "Scout" in combined_pool
+    assert "⭐" in pool_desc
+    assert "Scout" in pool_desc
 
 
 def test_truncate_text_never_splits_custom_emoji_or_mention() -> None:
@@ -2901,13 +2927,17 @@ async def test_captain_class_pick_transition_to_draft_respects_discord_embed_lim
         guild_emojis.append(em)
     guild.emojis = guild_emojis
 
-    edited_embeds: list[discord.Embed] = []
+    edited_embed_lists: list[list[discord.Embed]] = []
 
     async def _checked_edit(**kwargs):
-        embed = kwargs.get("embed")
-        if embed is not None:
-            _assert_valid_discord_embed(embed)
-            edited_embeds.append(embed)
+        embeds = list(kwargs.get("embeds") or [])
+        if kwargs.get("embed") is not None:
+            embeds = [kwargs["embed"]]
+        if embeds:
+            for em in embeds:
+                _assert_valid_discord_embed(em)
+            assert sum(len(em) for em in embeds) <= 6000
+            edited_embed_lists.append(embeds)
 
     msg = MagicMock(spec=discord.Message)
     msg.id = 9001
@@ -2917,9 +2947,12 @@ async def test_captain_class_pick_transition_to_draft_respects_discord_embed_lim
     sent_pings: list[str] = []
 
     async def _checked_send(content: str = "", **kwargs):
-        embed = kwargs.get("embed")
-        if embed is not None:
-            _assert_valid_discord_embed(embed)
+        embeds = list(kwargs.get("embeds") or [])
+        if kwargs.get("embed") is not None:
+            embeds = [kwargs["embed"]]
+        for em in embeds:
+            _assert_valid_discord_embed(em)
+        assert sum(len(em) for em in embeds) <= 6000
         if content:
             sent_pings.append(content)
         m = MagicMock(spec=discord.Message)
@@ -2986,11 +3019,13 @@ async def test_captain_class_pick_transition_to_draft_respects_discord_embed_lim
     assert session.phase == PugPhase.CAPTAIN_CLASS_PICK
     assert session.red.class_of(red_id) == TF2Class.DEMOMAN
 
-    # Captain 2 (BLU) picks Soldier -> transitions to DRAFT_PLAYER_PICK and renders cleanly
+    # Captain 2 (BLU) picks Soldier -> transitions to DRAFT_PLAYER_PICK and renders 2 embeds cleanly
     await cog.handle_captain_class_pick(_interaction(blu_id), channel.id, TF2Class.SOLDIER)
     assert session.phase == PugPhase.DRAFT_PLAYER_PICK
     assert session.blu.class_of(blu_id) == TF2Class.SOLDIER
-    assert edited_embeds[-1].title == "Draft — 🔒 Restricted"
+    assert len(edited_embed_lists[-1]) == 2
+    assert edited_embed_lists[-1][0].title == "Draft — 🔒 Restricted"
+    assert edited_embed_lists[-1][1].title == "Pool (16)"
     assert any(f"<@{blu_id}>" in p for p in sent_pings)
 
     await cog.cog_unload()
