@@ -47,13 +47,15 @@ maps = [
 [timers]
 # All durations are in seconds.
 # Set queue_expire = 0 to disable idle/offline queue expiry.
+# Set auto_ready = 0 to disable auto-ready after clicking Join or Ready.
 queue_expire = 5400
 queue_nudge_grace = 600
-ready_up = 180
+ready_up = 120
+auto_ready = 300
 mode_vote = 30
 captain_volunteer = 60
 draft_pick = 120
-class_pick = 45
+class_pick = 90
 map_vote = 30
 
 [serveme]

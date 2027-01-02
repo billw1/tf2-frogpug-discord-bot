@@ -1160,6 +1160,7 @@ class PugCog(commands.Cog):
             mode_vote_enabled=effective_mode_vote,
             restricted_max_tadpoles=self.config.restricted_max_tadpoles,
             defer_ready_up=defer_ready_up,
+            auto_ready_timeout=self.config.auto_ready_timeout,
         )
         state = ChannelPugState(session=session)
         self.channels[channel.id] = state
@@ -1201,11 +1202,14 @@ class PugCog(commands.Cog):
         state: ChannelPugState,
         plan: _PhaseIOPlan,
     ) -> None:
-        """Move `state` (READY_UP) to `live_matches`, open held Next Queue above it, then post Ready-Up below."""
+        """Move `state` (promoted out of QUEUE) to `live_matches`, open held Next Queue above it, then post below."""
         reusable_msg: discord.Message | None = None
         should_open_next = False
         async with state.lock:
-            if state.session.phase != PugPhase.READY_UP or state.phase_seq != plan.phase_seq:
+            if (
+                state.session.phase in (PugPhase.QUEUE, PugPhase.CANCELLED)
+                or state.phase_seq != plan.phase_seq
+            ):
                 return
             if self.channels.get(channel.id) is state:
                 self.channels.pop(channel.id, None)
@@ -2193,9 +2197,16 @@ class PugCog(commands.Cog):
                 self.config.ready_up_timeout,
                 self._on_ready_timeout,
             )
-            real_ids = [uid for uid in session.players if uid > 0]
-            if real_ids:
-                ping = f"🔔 **Ready up!** {' '.join(f'<@{uid}>' for uid in real_ids)}"
+            unready_real_ids = [
+                uid
+                for uid in session.players
+                if uid > 0 and uid not in session.ready_ids
+            ]
+            if unready_real_ids:
+                ping = (
+                    f"🔔 **Ready up!** "
+                    f"{' '.join(f'<@{uid}>' for uid in unready_real_ids)}"
+                )
 
         elif session.phase == PugPhase.MODE_VOTE:
             self._schedule_phase_timer(
@@ -2344,9 +2355,19 @@ class PugCog(commands.Cog):
                     if uid in state.session.players:
                         continue
                     player = next_q.session.players.pop(uid)
+                    carried_auto_ready = next_q.session.auto_ready_until.pop(
+                        uid, None
+                    )
+                    next_q.session.auto_ready_ids.discard(uid)
                     next_q.queue_last_active.pop(uid, None)
                     next_q.queue_nudge_deadlines.pop(uid, None)
-                    state.session.add_player(player)
+                    if len(state.session.players) + 1 >= state.session.max_players:
+                        self._refresh_session_roles(channel.guild, state.session)
+                    state.session.add_player(
+                        player,
+                        grant_auto_ready=False,
+                        auto_ready_until=carried_auto_ready,
+                    )
                     backfilled.append(player)
 
                 if backfilled:
@@ -2354,8 +2375,23 @@ class PugCog(commands.Cog):
                     bf_note = f"Backfilled: {bf_names}"
                     status_note = f"{base_note} • {bf_note}" if base_note else bf_note
 
-                if state.session.phase == PugPhase.READY_UP:
+                if state.session.phase != PugPhase.QUEUE:
                     refresh_next_q = True
+                    if state.session.phase in (
+                        PugPhase.MODE_VOTE,
+                        PugPhase.CAPTAIN_VOLUNTEER,
+                    ):
+                        extra_parts = ["All players auto-readied"]
+                        if state.session.phase == PugPhase.CAPTAIN_VOLUNTEER:
+                            extra_parts.append(
+                                self._format_auto_mode_note(state.session)
+                            )
+                        extra_note = " • ".join(extra_parts)
+                        status_note = (
+                            f"{status_note} • {extra_note}"
+                            if status_note
+                            else extra_note
+                        )
                 else:
                     self._cancel_tasks(next_q)
                     next_q.session.phase = PugPhase.CANCELLED
@@ -3190,13 +3226,29 @@ class PugCog(commands.Cog):
                         else ()
                     )
                     prev_phase = queue_state.session.phase
+                    if len(queue_state.session.players) >= queue_state.session.max_players:
+                        self._refresh_session_roles(channel.guild, queue_state.session)
                     new_phase = queue_state.session.release_queue_hold()
                     if new_phase != prev_phase:
-                        plan = self._prepare_phase_locked(channel, queue_state)
+                        auto_note: str | None = None
+                        if new_phase == PugPhase.CAPTAIN_VOLUNTEER:
+                            auto_note = (
+                                f"All players auto-readied • "
+                                f"{self._format_auto_mode_note(queue_state.session)}"
+                            )
+                        elif new_phase == PugPhase.MODE_VOTE:
+                            auto_note = "All players auto-readied"
+                        plan = self._prepare_phase_locked(
+                            channel, queue_state, status_note=auto_note
+                        )
             if new_phase is None:
                 return queue_state.session.phase
             if plan is not None:
-                if new_phase == PugPhase.READY_UP:
+                if new_phase in (
+                    PugPhase.READY_UP,
+                    PugPhase.MODE_VOTE,
+                    PugPhase.CAPTAIN_VOLUNTEER,
+                ):
                     await self._promote_to_ready_up_and_open_next_queue(
                         channel, queue_state, plan
                     )
@@ -3396,12 +3448,29 @@ class PugCog(commands.Cog):
                 player = member_to_player(interaction.user, self.config)
                 try:
                     prev_phase = state.session.phase
+                    if (
+                        prev_phase == PugPhase.QUEUE
+                        and not state.session.defer_ready_up
+                        and len(state.session.players) + 1
+                        >= state.session.max_players
+                    ):
+                        self._refresh_session_roles(channel.guild, state.session)
                     new_phase = state.session.add_player(player)
                 except PugError as exc:
                     error_msg = str(exc)
                 else:
                     if new_phase != prev_phase:
-                        phase_plan = self._prepare_phase_locked(channel, state)
+                        auto_note: str | None = None
+                        if new_phase == PugPhase.CAPTAIN_VOLUNTEER:
+                            auto_note = (
+                                f"All players auto-readied • "
+                                f"{self._format_auto_mode_note(state.session)}"
+                            )
+                        elif new_phase == PugPhase.MODE_VOTE:
+                            auto_note = "All players auto-readied"
+                        phase_plan = self._prepare_phase_locked(
+                            channel, state, status_note=auto_note
+                        )
                     else:
                         state.queue_last_active[player.user_id] = time.time()
                         state.pending_expired_names.clear()
@@ -3418,7 +3487,11 @@ class PugCog(commands.Cog):
         await self._ack_silent(interaction)
         self._cancel_lobby_reminder_task(channel.guild.id, interaction.user.id)
         if phase_plan is not None:
-            if phase_plan.phase == PugPhase.READY_UP:
+            if phase_plan.phase in (
+                PugPhase.READY_UP,
+                PugPhase.MODE_VOTE,
+                PugPhase.CAPTAIN_VOLUNTEER,
+            ):
                 await self._promote_to_ready_up_and_open_next_queue(
                     channel, state, phase_plan
                 )
@@ -3553,6 +3626,7 @@ class PugCog(commands.Cog):
             if (
                 state.session.phase == PugPhase.READY_UP
                 and interaction.user.id in state.session.ready_ids
+                and interaction.user.id not in state.session.auto_ready_ids
             ):
                 noop = True
             else:
@@ -3561,6 +3635,7 @@ class PugCog(commands.Cog):
                     if (
                         prev_phase == PugPhase.READY_UP
                         and not state.session.mode_vote_enabled
+                        and interaction.user.id not in state.session.ready_ids
                         and len(state.session.ready_ids) + 1
                         >= state.session.max_players
                     ):
@@ -4995,7 +5070,8 @@ class PugCog(commands.Cog):
                         is_experienced=is_exp,
                         banned_classes=bans,
                         is_captain_banned=is_cap_banned,
-                    )
+                    ),
+                    grant_auto_ready=False,
                 )
                 used_ids.add(next_id)
                 while next_id in used_ids:
@@ -5003,14 +5079,25 @@ class PugCog(commands.Cog):
 
             phase_plan: _PhaseIOPlan | None = None
             if session.phase != prev_phase:
-                phase_plan = self._prepare_phase_locked(interaction.channel, state)
+                auto_note = (
+                    self._format_auto_mode_note(session)
+                    if session.phase == PugPhase.CAPTAIN_VOLUNTEER
+                    else None
+                )
+                phase_plan = self._prepare_phase_locked(
+                    interaction.channel, state, status_note=auto_note
+                )
 
         await self._respond_ephemeral(
             interaction,
             f"🤖 Added **{needed}** simulated player(s) to the queue!",
         )
         if phase_plan is not None:
-            if phase_plan.phase == PugPhase.READY_UP:
+            if phase_plan.phase in (
+                PugPhase.READY_UP,
+                PugPhase.MODE_VOTE,
+                PugPhase.CAPTAIN_VOLUNTEER,
+            ):
                 await self._promote_to_ready_up_and_open_next_queue(
                     interaction.channel, state, phase_plan
                 )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import time
 from dataclasses import dataclass, field
 
 from tf2_pug_bot.config import DEFAULT_MAP_POOL, DEFAULT_MAP_VOTE_RECENCY_WEIGHTS
@@ -39,12 +40,15 @@ class PugSession:
     mode_vote_enabled: bool = False
     restricted_max_tadpoles: int = 4
     defer_ready_up: bool = False
+    auto_ready_timeout: int = 0
 
     phase: PugPhase = PugPhase.QUEUE
     mode: PugMode = PugMode.UNRESTRICTED
 
     players: dict[int, Player] = field(default_factory=dict)
     ready_ids: set[int] = field(default_factory=set)
+    auto_ready_ids: set[int] = field(default_factory=set)
+    auto_ready_until: dict[int, float] = field(default_factory=dict)
     mode_votes: dict[int, PugMode] = field(default_factory=dict)
     captain_volunteers: list[int] = field(default_factory=list)
 
@@ -115,7 +119,14 @@ class PugSession:
     # Phase 1: Queue
     # ------------------------------------------------------------------
 
-    def add_player(self, player: Player) -> PugPhase:
+    def add_player(
+        self,
+        player: Player,
+        *,
+        now: float | None = None,
+        grant_auto_ready: bool = True,
+        auto_ready_until: float | None = None,
+    ) -> PugPhase:
         """Add a player to the queue; transitions to READY_UP when full unless held."""
         if self.phase != PugPhase.QUEUE:
             raise PugError("Players can only join during the queue phase.")
@@ -124,18 +135,25 @@ class PugSession:
         if len(self.players) >= self.max_players:
             raise PugError("The queue is already full.")
 
+        ts = time.time() if now is None else now
         self.players[player.user_id] = player
+        if self.auto_ready_timeout > 0:
+            if auto_ready_until is not None:
+                if auto_ready_until > ts:
+                    self.auto_ready_until[player.user_id] = auto_ready_until
+                else:
+                    self.auto_ready_until.pop(player.user_id, None)
+            elif grant_auto_ready:
+                self.auto_ready_until[player.user_id] = ts + self.auto_ready_timeout
         if len(self.players) == self.max_players and not self.defer_ready_up:
-            self.phase = PugPhase.READY_UP
-            self.ready_ids.clear()
+            return self._begin_ready_up(now=ts)
         return self.phase
 
-    def release_queue_hold(self) -> PugPhase:
+    def release_queue_hold(self, *, now: float | None = None) -> PugPhase:
         """Release a live-match queue hold and start READY_UP if already full."""
         self.defer_ready_up = False
         if self.phase == PugPhase.QUEUE and len(self.players) >= self.max_players:
-            self.phase = PugPhase.READY_UP
-            self.ready_ids.clear()
+            return self._begin_ready_up(now=now)
         return self.phase
 
     def remove_player(self, user_id: int) -> None:
@@ -145,6 +163,8 @@ class PugSession:
         if user_id not in self.players:
             raise PugError("You are not in the queue.")
         del self.players[user_id]
+        self.auto_ready_until.pop(user_id, None)
+        self.auto_ready_ids.discard(user_id)
 
     def tadpole_count(self) -> int:
         """Return the number of Tadpoles currently in the PUG."""
@@ -164,22 +184,58 @@ class PugSession:
     # Phase 2: CS:GO-Style Ready-Up
     # ------------------------------------------------------------------
 
-    def mark_ready(self, user_id: int) -> PugPhase:
+    def _begin_ready_up(self, *, now: float | None = None) -> PugPhase:
+        """Enter READY_UP and pre-ready players within their manual auto-ready window."""
+        ts = time.time() if now is None else now
+        self.phase = PugPhase.READY_UP
+        self.ready_ids.clear()
+        self.auto_ready_ids.clear()
+
+        if self.auto_ready_timeout > 0:
+            self.auto_ready_until = {
+                uid: exp
+                for uid, exp in self.auto_ready_until.items()
+                if uid in self.players and exp > ts
+            }
+            for uid in self.auto_ready_until:
+                self.ready_ids.add(uid)
+                self.auto_ready_ids.add(uid)
+        else:
+            self.auto_ready_until.clear()
+
+        if len(self.ready_ids) == self.max_players:
+            return self._complete_ready_up()
+        return self.phase
+
+    def _complete_ready_up(self) -> PugPhase:
+        """Advance out of READY_UP once all players are ready and clear auto-ready grace."""
+        self.auto_ready_until.clear()
+        self.auto_ready_ids.clear()
+        self.mode_votes.clear()
+        if self.mode_vote_enabled:
+            self.phase = PugPhase.MODE_VOTE
+        else:
+            self.mode = self.resolve_auto_mode()
+            self.captain_volunteers.clear()
+            self.phase = PugPhase.CAPTAIN_VOLUNTEER
+        return self.phase
+
+    def mark_ready(
+        self, user_id: int, *, now: float | None = None
+    ) -> PugPhase:
         """Mark a queued player ready; advances to MODE_VOTE or CAPTAIN_VOLUNTEER when all are ready."""
         if self.phase != PugPhase.READY_UP:
             raise PugError("Ready-up is not active.")
         if user_id not in self.players:
             raise PugError("You are not part of this ready-up.")
 
+        ts = time.time() if now is None else now
         self.ready_ids.add(user_id)
+        self.auto_ready_ids.discard(user_id)
+        if self.auto_ready_timeout > 0:
+            self.auto_ready_until[user_id] = ts + self.auto_ready_timeout
         if len(self.ready_ids) == self.max_players:
-            self.mode_votes.clear()
-            if self.mode_vote_enabled:
-                self.phase = PugPhase.MODE_VOTE
-            else:
-                self.mode = self.resolve_auto_mode()
-                self.captain_volunteers.clear()
-                self.phase = PugPhase.CAPTAIN_VOLUNTEER
+            return self._complete_ready_up()
         return self.phase
 
     def decline_ready(self, user_id: int) -> Player:
@@ -190,7 +246,9 @@ class PugSession:
             raise PugError("You are not part of this ready-up.")
 
         removed = self.players.pop(user_id)
+        self.auto_ready_until.pop(user_id, None)
         self.ready_ids.clear()
+        self.auto_ready_ids.clear()
         self.phase = PugPhase.QUEUE
         return removed
 
@@ -203,7 +261,9 @@ class PugSession:
         ]
         for player in dropped:
             del self.players[player.user_id]
+            self.auto_ready_until.pop(player.user_id, None)
         self.ready_ids.clear()
+        self.auto_ready_ids.clear()
         self.phase = PugPhase.QUEUE
         return dropped
 
@@ -945,6 +1005,9 @@ class PugSession:
 
         del self.players[out_user_id]
         self.players[in_player.user_id] = in_player
+
+        self.auto_ready_until.pop(out_user_id, None)
+        self.auto_ready_ids.discard(out_user_id)
 
         if out_user_id in self.ready_ids:
             self.ready_ids.remove(out_user_id)

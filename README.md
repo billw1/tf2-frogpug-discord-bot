@@ -22,7 +22,7 @@ flowchart TD
     Queue -- "18/18 Players" --> ReadyUp
 
     subgraph R["2. Ready-Up & Setup"]
-        ReadyUp["Ready-Up (3m)<br/>Pings all 18 players"]
+        ReadyUp["Ready-Up (2m)<br/>Pings unready players; 5m auto-ready from Join/Ready"]
         ReadyCheck{"All 18 Ready?"}
         DropUnready["Drop Unready / Declined Player(s)"]
         ModeVote["Mode Selection<br/>Auto by Tadpoles (1–4 → Restricted; 0 or 5+ → Unrestricted)<br/>or optional 30s Mode Vote (mode_vote = true)"]
@@ -38,14 +38,14 @@ flowchart TD
 
     subgraph D["3. Draft (Snake / Alternating)"]
         DraftLoop["Captain Drafts Player (120s)<br/>Priority: Tadpoles (Restricted) → Prev Medics → Pool<br/>(Odd-Tadpole snake reset in Restricted)"]
-        ClassPick["Drafted Player Picks Class (45s)<br/>Tadpoles: no Demo/Sniper<br/>Restricted: class bans active if Tadpole on class<br/>(Opposite captain can draft in parallel)"]
-        CapOverride["Captain Class Override (45s)<br/>Auto-picks legal class if both time out"]
+        ClassPick["Drafted Player Picks Class (90s)<br/>Tadpoles: no Demo/Sniper<br/>Restricted: class bans active if Tadpole on class<br/>(Opposite captain can draft in parallel)"]
+        CapOverride["Captain Class Override (90s)<br/>Auto-picks legal class if both time out"]
         AutoClass["Auto-Assign Last Open Class"]
         DraftDone{"All Players &<br/>Classes Assigned?"}
 
         DraftLoop -- "1 class left on team" --> AutoClass --> DraftDone
         DraftLoop -- "2+ classes left" --> ClassPick
-        ClassPick -- "45s Timeout" --> CapOverride --> DraftDone
+        ClassPick -- "90s Timeout" --> CapOverride --> DraftDone
         ClassPick -- "Picked" --> DraftDone
         DraftDone -- "No (auto-places final player)" --> DraftLoop
     end
@@ -88,13 +88,13 @@ flowchart TD
   - **Presence-Aware Queue Expiry:** Players who are green **Online**, in the **Lobby VC**, or playing **Team Fortress 2** are immune to expiry. Idle/offline players receive a shared **"Still here"** nudge after `90m` (`queue_expire = 5400`) and are removed after a `10m` grace period (`queue_nudge_grace = 600`) if they don't respond.
   - **Live Role & Nickname Sync:** Changes to Discord roles (`Tadpole`, `Experienced`, `Captain Banned`, `⛔<class>`) and nicknames sync live during queue and draft.
   - **Lobby VC Status & Live Discord Scheduled Events:** Displays the current queue count and PUG phase in the Lobby VC status subtitle (restoring it if Discord clears it when the VC empties) and automatically manages a live Discord Scheduled Event once the queue reaches `live_event_min_players` (default `6`).
-- **CS:GO-Style Ready-Up (3m):** Pings all 18 players with **Ready** / **Not Ready** buttons. Declining immediately drops that player and reopens the queue; timing out drops all unready players while keeping ready players queued.
+- **CS:GO-Style Ready-Up (2m) with Auto-Ready (5m):** Pings unready players with **Ready** / **Not Ready** buttons. After clicking **Join** or **Ready**, players are automatically pre-readied if Ready-Up triggers within `5m` (`auto_ready = 300`, never self-extended; cleared on Leave, Not Ready, idle expiry, or PUG start) and omitted from Ready-Up pings (skipping straight to Captain Volunteer/Mode Vote if all 18 are auto-readied). Declining immediately drops that player and reopens the queue; timing out drops all unready players while keeping ready players queued.
 - **Auto-Mode by Tadpole Count (or Optional Mode Vote):** By default (`mode_vote = false`), Ready-Up skips straight to Captain Volunteer and selects **🔒 Restricted** when `1–4` Tadpoles are in the PUG (configurable via `restricted_max_tadpoles`), or **🔓 Unrestricted** when there are `0` or `5+` Tadpoles. Set `mode_vote = true` in `settings.toml` (or `/pug start mode_vote:true`) to run a 30s **🔒 Restricted** vs **🔓 Unrestricted** vote instead (ties default to **Unrestricted**).
 - **Captain Volunteer (1m) + Random Fallback:** Up to 2 eligible non-Tadpole volunteers (Tadpoles and `Captain Banned` players cannot volunteer; random fallback prefers eligible non-Tadpoles, then Tadpoles, before `Captain Banned` players). The lower-tier captain (`Tadpole < Neither < Experienced`) gets **BLU** (first pick); equal tiers are randomized.
 - **Snake / Alternating Draft with Cross-Team Overlap:**
   - **Configurable Order:** Defaults to **Snake** (`A B B A A B B A ...`) via `draft_order = "snake"` (or `"alternating"` for `A B A B ...`), displayed with a visual pick-order progress bar. In **Restricted** snake drafts with an odd number of Tadpoles, the team taking the extra Tadpole restarts the snake for the remaining players.
   - **Captain Class Pick (120s):** Both captains pick their classes first (captains are not subject to `⛔<class>` bans; random legal auto-pick on timeout).
-  - **Overlapped Draft & Class Selection:** While one team's drafted player chooses their class (`45s` timer → `45s` Captain Override → random legal auto-pick), the opposite captain can already draft their next player (`120s` timer → auto-draft prioritizing `Experienced → Neither → Tadpole`). Drafting pauses only if the next picking team still has its own pending class pick, or in Restricted mode while a Tadpole is still selecting their class after all Tadpoles are drafted. Single remaining classes and the final unpicked player are assigned automatically.
+  - **Overlapped Draft & Class Selection:** While one team's drafted player chooses their class (`90s` timer → `90s` Captain Override → random legal auto-pick), the opposite captain can already draft their next player (`120s` timer → auto-draft prioritizing `Experienced → Neither → Tadpole`). Drafting pauses only if the next picking team still has its own pending class pick, or in Restricted mode while a Tadpole is still selecting their class after all Tadpoles are drafted. Single remaining classes and the final unpicked player are assigned automatically.
   - **Tadpole Rules:** Tadpoles cannot pick **Demoman** or **Sniper** in *both* Restricted and Unrestricted PUGs (unless a host runs `/pug start allow_tadpole_demo_sniper:true`).
   - **Restricted Class Bans (`⛔<class>`):** In Restricted mode, drafted non-Tadpoles cannot pick classes they are banned from if a Tadpole is currently playing that class on either team. Captains see `⭐` (strong open class) and `⛔` (active Tadpole ban) hints while drafting.
   - **Pick Priority:** In Restricted PUGs, all **Tadpoles** are drafted first; in both modes, **previous-map Medics** (`🛡️ Med Priority`, persisted in `data/history.json`) are drafted next.

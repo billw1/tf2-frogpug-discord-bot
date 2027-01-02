@@ -147,11 +147,12 @@ class BotConfig:
     restricted_max_tadpoles: int = 4
     queue_expire_timeout: int = 5400
     queue_nudge_grace: int = 600
-    ready_up_timeout: int = 180
+    ready_up_timeout: int = 120
+    auto_ready_timeout: int = 300
     mode_vote_timeout: int = 30
     captain_volunteer_timeout: int = 60
     draft_pick_timeout: int = 120
-    class_pick_timeout: int = 45
+    class_pick_timeout: int = 90
     map_vote_timeout: int = 30
 
     match_poll_interval: int = 30
@@ -423,7 +424,13 @@ class BotConfig:
                 toml_data, "timers", "queue_nudge_grace", "QUEUE_NUDGE_GRACE", 600
             ),
             ready_up_timeout=_pick_int(
-                toml_data, "timers", "ready_up", "READY_UP_TIMEOUT", 180
+                toml_data, "timers", "ready_up", "READY_UP_TIMEOUT", 120
+            ),
+            auto_ready_timeout=max(
+                0,
+                _pick_int(
+                    toml_data, "timers", "auto_ready", "AUTO_READY_TIMEOUT", 300
+                ),
             ),
             mode_vote_timeout=_pick_int(
                 toml_data, "timers", "mode_vote", "MODE_VOTE_TIMEOUT", 30
@@ -435,7 +442,7 @@ class BotConfig:
                 toml_data, "timers", "draft_pick", "DRAFT_PICK_TIMEOUT", 120
             ),
             class_pick_timeout=_pick_int(
-                toml_data, "timers", "class_pick", "CLASS_PICK_TIMEOUT", 45
+                toml_data, "timers", "class_pick", "CLASS_PICK_TIMEOUT", 90
             ),
             map_vote_timeout=_pick_int(
                 toml_data, "timers", "map_vote", "MAP_VOTE_TIMEOUT", 30

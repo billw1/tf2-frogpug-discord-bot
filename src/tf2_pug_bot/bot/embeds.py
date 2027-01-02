@@ -515,7 +515,11 @@ def build_pug_embeds(
             color=discord.Color.gold(),
         )
         lines = [
-            f"{'✅' if p.user_id in session.ready_ids else '⏳'} {_mention_or_name(p.user_id, session)}"
+            (
+                f"✅ {_mention_or_name(p.user_id, session)} *(auto)*"
+                if p.user_id in session.auto_ready_ids
+                else f"{'✅' if p.user_id in session.ready_ids else '⏳'} {_mention_or_name(p.user_id, session)}"
+            )
             for p in session.players.values()
         ]
         _add_chunked_field(embed, "Players", lines, inline=False)

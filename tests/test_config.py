@@ -39,7 +39,9 @@ maps = ["pl_upward_f12", "koth_product_final"]
 queue_expire = 3600
 queue_nudge_grace = 300
 ready_up = 90
+auto_ready = 180
 draft_pick = 75
+class_pick = 70
 
 [serveme]
 tournament_readymode = 1
@@ -82,7 +84,9 @@ class_emoji_mode = true
     assert cfg.queue_expire_timeout == 3600
     assert cfg.queue_nudge_grace == 300
     assert cfg.ready_up_timeout == 90
+    assert cfg.auto_ready_timeout == 180
     assert cfg.draft_pick_timeout == 75
+    assert cfg.class_pick_timeout == 70
     assert cfg.tournament_readymode == 1
     assert cfg.reuse_server is False
     assert cfg.auto_extend_server is False
@@ -99,10 +103,20 @@ class_emoji_mode = true
     assert default_cfg.captain_banned_role_name == "Captain Banned"
     assert default_cfg.mode_vote is False
     assert default_cfg.restricted_max_tadpoles == 4
+    assert default_cfg.ready_up_timeout == 120
+    assert default_cfg.auto_ready_timeout == 300
+    assert default_cfg.class_pick_timeout == 90
     assert default_cfg.auto_extend_server is True
     assert default_cfg.rcon_log_host == ""
     assert default_cfg.rcon_log_port == 0
     assert default_cfg.vc_move_mode == "immediate"
+
+    disabled_auto_file = tmp_path / "disabled_auto.toml"
+    disabled_auto_file.write_text("[timers]\nauto_ready = 0\n", encoding="utf-8")
+    assert (
+        BotConfig.load(env_path=env_file, settings_path=disabled_auto_file).auto_ready_timeout
+        == 0
+    )
 
     invalid_mode_file = tmp_path / "invalid_mode.toml"
     invalid_mode_file.write_text(

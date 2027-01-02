@@ -1427,7 +1427,12 @@ async def test_cmd_cancel_and_sub_require_target_when_both_live_and_queue_exist(
 
     from tf2_pug_bot.pug.models import Player, PugPhase, ServerInfo, TF2Class
 
-    cfg = BotConfig(team_size=2, mock_serveme=True, queue_expire_timeout=0)
+    cfg = BotConfig(
+        team_size=2,
+        mock_serveme=True,
+        queue_expire_timeout=0,
+        auto_ready_timeout=0,
+    )
     channel = MagicMock(spec=discord.TextChannel)
     channel.id = 93
     channel.name = "pugbot"
@@ -1941,7 +1946,12 @@ async def test_ready_up_opens_next_queue_above_current_pug_and_blocks_participan
 
     from tf2_pug_bot.pug.models import Player, PugPhase
 
-    cfg = BotConfig(team_size=2, mock_serveme=True, queue_expire_timeout=0)
+    cfg = BotConfig(
+        team_size=2,
+        mock_serveme=True,
+        queue_expire_timeout=0,
+        auto_ready_timeout=0,
+    )
     channel = MagicMock(spec=discord.TextChannel)
     channel.id = 210
     channel.name = "pugbot"
@@ -2038,7 +2048,12 @@ async def test_ready_up_failure_backfills_from_next_queue_and_collapses_or_resta
 
     from tf2_pug_bot.pug.models import Player, PugPhase
 
-    cfg = BotConfig(team_size=2, mock_serveme=True, queue_expire_timeout=0)
+    cfg = BotConfig(
+        team_size=2,
+        mock_serveme=True,
+        queue_expire_timeout=0,
+        auto_ready_timeout=0,
+    )
     channel = MagicMock(spec=discord.TextChannel)
     channel.id = 211
     channel.name = "pugbot"
@@ -2273,7 +2288,12 @@ async def test_ready_up_auto_mode_and_draft_ui_mode_notes(tmp_path: Path) -> Non
     from tf2_pug_bot.bot.embeds import build_pug_embed
     from tf2_pug_bot.pug.models import Player, PugMode, PugPhase
 
-    cfg = BotConfig(team_size=3, queue_expire_timeout=0, live_event_min_players=0)
+    cfg = BotConfig(
+        team_size=3,
+        queue_expire_timeout=0,
+        live_event_min_players=0,
+        auto_ready_timeout=0,
+    )
     channel = MagicMock(spec=discord.TextChannel)
     channel.id = 910
     channel.name = "pugbot"
@@ -3029,3 +3049,326 @@ async def test_captain_class_pick_transition_to_draft_respects_discord_embed_lim
     assert any(f"<@{blu_id}>" in p for p in sent_pings)
 
     await cog.cog_unload()
+
+
+async def test_auto_ready_pings_only_unready_renders_badge_and_handles_manual_click(
+    tmp_path: Path,
+) -> None:
+    import time
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugPhase
+
+    cfg = BotConfig(
+        team_size=2,
+        mock_serveme=True,
+        queue_expire_timeout=0,
+        ready_up_timeout=120,
+        auto_ready_timeout=300,
+        live_event_min_players=0,
+    )
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 810
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 8100
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+
+    sent_messages: list[MagicMock] = []
+
+    async def _fake_send(*args, **kwargs):
+        m = MagicMock(spec=discord.Message)
+        m.id = 7000 + len(sent_messages)
+        m.edit = AsyncMock()
+        m.delete = AsyncMock()
+        m._send_args = args
+        m._send_kwargs = kwargs
+        sent_messages.append(m)
+        return m
+
+    channel.send = AsyncMock(side_effect=_fake_send)
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+
+    state = await cog.open_new_queue(channel)
+    # Players 1 & 2 joined >5m ago (expired), Player 3 joined 1m ago, Player 4 joins now
+    old_ts = time.time() - 400
+    state.session.add_player(Player(1, "Old1"), now=old_ts)
+    state.session.add_player(Player(2, "Old2"), now=old_ts)
+    state.session.add_player(Player(3, "Recent3"), now=time.time() - 60)
+
+    await cog.handle_join(
+        _make_fake_interaction(channel, _make_fake_member(4, "Fresh4")),
+        channel.id,
+    )
+
+    assert cog.live_matches[channel.id] is state
+    assert state.session.phase == PugPhase.READY_UP
+    assert state.session.ready_ids == {3, 4}
+    assert state.session.auto_ready_ids == {3, 4}
+
+    # Ready-Up embed renders 2/4 and marks auto-readied players with *(auto)*
+    ready_embed = state.message._send_kwargs["embed"]
+    assert ready_embed.title == "Ready Up (2/4)"
+    players_val = ready_embed.fields[0].value or ""
+    assert "⏳ <@1>" in players_val
+    assert "⏳ <@2>" in players_val
+    assert "✅ <@3> *(auto)*" in players_val
+    assert "✅ <@4> *(auto)*" in players_val
+
+    # Ready-Up ping ONLY mentions unready players (1 & 2), NOT auto-readied (3 & 4)
+    assert state.ping_message is not None
+    ping_text = state.ping_message._send_args[0]
+    assert "<@1>" in ping_text and "<@2>" in ping_text
+    assert "<@3>" not in ping_text and "<@4>" not in ping_text
+
+    # Auto-readied player 3 clicks Ready manually -> refreshes deadline & clears *(auto)*
+    prev_deadline = state.session.auto_ready_until[3]
+    await cog.handle_ready(
+        _make_fake_interaction(channel, _make_fake_member(3, "Recent3")),
+        channel.id,
+    )
+    assert state.session.phase == PugPhase.READY_UP
+    assert 3 not in state.session.auto_ready_ids
+    assert state.session.auto_ready_until[3] > prev_deadline
+
+    # Unready players 1 & 2 click Ready -> advances to CAPTAIN_VOLUNTEER with NO extra ping
+    await cog.handle_ready(
+        _make_fake_interaction(channel, _make_fake_member(1, "Old1")),
+        channel.id,
+    )
+    sent_before_pass = len(sent_messages)
+    await cog.handle_ready(
+        _make_fake_interaction(channel, _make_fake_member(2, "Old2")),
+        channel.id,
+    )
+    assert state.session.phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert state.ping_message is None
+    assert len(sent_messages) == sent_before_pass  # no extra ping sent!
+
+    await cog.cog_unload()
+
+
+async def test_auto_ready_all_recent_joins_skip_ready_up_and_open_next_queue(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import PugPhase
+
+    cfg = BotConfig(
+        team_size=2,
+        mock_serveme=True,
+        queue_expire_timeout=0,
+        auto_ready_timeout=300,
+        live_event_min_players=0,
+    )
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 811
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 8110
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+
+    sent_messages: list[MagicMock] = []
+
+    async def _fake_send(*args, **kwargs):
+        m = MagicMock(spec=discord.Message)
+        m.id = 7100 + len(sent_messages)
+        m.edit = AsyncMock()
+        m.delete = AsyncMock()
+        m._send_args = args
+        m._send_kwargs = kwargs
+        sent_messages.append(m)
+        return m
+
+    channel.send = AsyncMock(side_effect=_fake_send)
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+    cog.planner.on_pug_started = AsyncMock()
+
+    state = await cog.open_new_queue(channel)
+    for uid in (1, 2, 3, 4):
+        await cog.handle_join(
+            _make_fake_interaction(channel, _make_fake_member(uid, f"P{uid}")),
+            channel.id,
+        )
+
+    # All 4 joined within 5m -> skips READY_UP straight to CAPTAIN_VOLUNTEER!
+    assert cog.live_matches[channel.id] is state
+    assert state.session.phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert state.ping_message is None
+    next_q = cog.channels[channel.id]
+    assert next_q is not state
+    assert next_q.session.phase == PugPhase.QUEUE
+    assert next_q.session.defer_ready_up is True
+    cap_embed = state.message._send_kwargs["embed"]
+    assert "Captains (0/2)" in (cap_embed.title or "")
+    assert "All players auto-readied" in (cap_embed.footer.text or "")
+    cog.planner.on_pug_started.assert_awaited_once_with(channel.guild)
+
+    await cog.cog_unload()
+
+
+async def test_auto_ready_next_queue_backfill_preserves_original_join_time(
+    tmp_path: Path,
+) -> None:
+    import time
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import Player, PugPhase
+
+    cfg = BotConfig(
+        team_size=2,
+        mock_serveme=True,
+        queue_expire_timeout=0,
+        auto_ready_timeout=300,
+        live_event_min_players=0,
+    )
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 812
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 8120
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+    channel.send = AsyncMock(
+        side_effect=lambda *a, **kw: MagicMock(
+            spec=discord.Message,
+            edit=AsyncMock(),
+            delete=AsyncMock(),
+            _send_args=a,
+            _send_kwargs=kw,
+        )
+    )
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+
+    # P1..P3 joined >5m ago, P4 joins now -> READY_UP with only P4 auto-readied
+    pug_state = await cog.open_new_queue(channel)
+    old_ts = time.time() - 600
+    for uid in (1, 2, 3):
+        pug_state.session.add_player(Player(uid, f"P{uid}"), now=old_ts)
+    await cog.handle_join(
+        _make_fake_interaction(channel, _make_fake_member(4, "P4")),
+        channel.id,
+    )
+    assert pug_state.session.phase == PugPhase.READY_UP
+
+    # P1 & P2 manually click Ready (P3 remains unready so READY_UP stays open)
+    for uid in (1, 2):
+        pug_state.session.mark_ready(uid)
+
+    # Next Queue has P10 (joined 10m ago -> expired!) and P11 (joined 20s ago -> fresh!)
+    next_q = cog.channels[channel.id]
+    next_q.session.add_player(Player(10, "StaleNext10"), now=time.time() - 600)
+    next_q.session.add_player(Player(11, "FreshNext11"), now=time.time() - 20)
+
+    # Auto-readied P4 declines -> P10 backfills, P1 & P2 auto-ready, stale P10 & P3 do NOT!
+    await cog.handle_not_ready(
+        _make_fake_interaction(channel, _make_fake_member(4, "P4")),
+        channel.id,
+    )
+    assert pug_state.session.phase == PugPhase.READY_UP
+    assert set(pug_state.session.players.keys()) == {1, 2, 3, 10}
+    assert pug_state.session.ready_ids == {1, 2}
+    assert pug_state.session.auto_ready_ids == {1, 2}
+    assert 10 not in pug_state.session.ready_ids
+    assert "<@10>" in pug_state.ping_message._send_args[0]
+    assert "<@3>" in pug_state.ping_message._send_args[0]
+    assert "<@1>" not in pug_state.ping_message._send_args[0]
+
+    # P3 clicks Ready, then P10 declines -> fresh P11 backfills -> all 4 (1, 2, 3, 11) auto-ready -> CAPTAIN_VOLUNTEER!
+    await cog.handle_ready(
+        _make_fake_interaction(channel, _make_fake_member(3, "P3")),
+        channel.id,
+    )
+    await cog.handle_not_ready(
+        _make_fake_interaction(channel, _make_fake_member(10, "StaleNext10")),
+        channel.id,
+    )
+    assert pug_state.session.phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert set(pug_state.session.players.keys()) == {1, 2, 3, 11}
+    assert pug_state.ping_message is None
+
+    await cog.cog_unload()
+
+
+async def test_sim_fill_does_not_auto_ready_simulated_players(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import PugPhase
+
+    cfg = BotConfig(
+        team_size=2,
+        dev_mode=True,
+        mock_serveme=True,
+        queue_expire_timeout=0,
+        auto_ready_timeout=300,
+        live_event_min_players=0,
+    )
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 813
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 8130
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+    channel.send = AsyncMock(
+        side_effect=lambda *a, **kw: MagicMock(
+            spec=discord.Message, edit=AsyncMock(), delete=AsyncMock()
+        )
+    )
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+
+    state = await cog.open_new_queue(channel)
+    host = _make_fake_member(1, "Host", is_admin=True)
+    await cog.handle_join(_make_fake_interaction(channel, host), channel.id)
+    await cog.cmd_sim_fill.callback(cog, _make_fake_interaction(channel, host))
+
+    # Human host is auto-readied from Join, simulated players are NOT -> enters READY_UP at 1/4
+    assert state.session.phase == PugPhase.READY_UP
+    assert state.session.ready_ids == {1}
+    assert state.session.auto_ready_ids == {1}
+
+    await cog.cog_unload()
+

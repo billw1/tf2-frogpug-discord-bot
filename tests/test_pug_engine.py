@@ -1147,3 +1147,99 @@ def test_sync_player_removes_newly_captain_banned_volunteer() -> None:
 
     blu_cap, red_cap = session.finalize_captains(rng=random.Random(0))
     assert 1 not in {blu_cap.user_id, red_cap.user_id}
+
+
+def test_auto_ready_from_join_and_ready_with_expiry_and_no_self_extend() -> None:
+    session = PugSession(team_size=2, auto_ready_timeout=300)
+    players = _make_players(6)
+
+    # Players 1 & 2 join early (valid until t=400)
+    session.add_player(players[0], now=100.0)
+    session.add_player(players[1], now=100.0)
+    # Players 3 & 4 join later (valid until t=750 and t=760) -> triggers READY_UP at t=460
+    session.add_player(players[2], now=450.0)
+    phase = session.add_player(players[3], now=460.0)
+
+    assert phase == PugPhase.READY_UP
+    assert session.ready_ids == {3, 4}
+    assert session.auto_ready_ids == {3, 4}
+    assert set(session.auto_ready_until.keys()) == {3, 4}
+
+    # Player 1 manually clicks Ready at t=470 -> valid until t=770
+    assert session.mark_ready(1, now=470.0) == PugPhase.READY_UP
+    assert session.ready_ids == {1, 3, 4}
+    assert session.auto_ready_ids == {3, 4}
+    assert session.auto_ready_until[1] == 770.0
+
+    # Player 2 times out -> dropped; 1, 3, 4 stay queued with original deadlines (no self-extend!)
+    dropped = session.resolve_ready_timeout()
+    assert [p.user_id for p in dropped] == [2]
+    assert session.phase == PugPhase.QUEUE
+    assert session.ready_ids == set()
+    assert session.auto_ready_ids == set()
+    assert session.auto_ready_until == {1: 770.0, 3: 750.0, 4: 760.0}
+
+    # Player 5 joins at t=755 -> Player 3 expired (750 <= 755), while 1, 4, 5 auto-ready!
+    phase2 = session.add_player(players[4], now=755.0)
+    assert phase2 == PugPhase.READY_UP
+    assert session.ready_ids == {1, 4, 5}
+    assert session.auto_ready_ids == {1, 4, 5}
+    assert 3 not in session.ready_ids
+
+    # Player 3 manually clicks Ready -> completes ready-up and clears auto-ready memory
+    assert session.mark_ready(3, now=760.0) == PugPhase.CAPTAIN_VOLUNTEER
+    assert session.auto_ready_until == {}
+    assert session.auto_ready_ids == set()
+
+
+def test_auto_ready_clears_on_leave_decline_and_sub() -> None:
+    session = PugSession(team_size=2, auto_ready_timeout=300)
+    players = _make_players(6)
+
+    session.add_player(players[0], now=100.0)
+    session.add_player(players[1], now=100.0)
+    # Leaving queue clears auto-ready
+    session.remove_player(1)
+    assert 1 not in session.auto_ready_until
+
+    # Re-add 1 without granting auto-ready, then fill queue at t=110
+    session.add_player(players[0], now=110.0, grant_auto_ready=False)
+    session.add_player(players[2], now=110.0)
+    assert session.add_player(players[3], now=110.0) == PugPhase.READY_UP
+    assert session.ready_ids == {2, 3, 4}
+    assert session.auto_ready_ids == {2, 3, 4}
+
+    # Subbing out an auto-readied player clears their grace & auto badge
+    session.sub_player(2, players[4])
+    assert 2 not in session.auto_ready_until
+    assert 2 not in session.auto_ready_ids
+    assert 5 not in session.auto_ready_until
+    assert 5 not in session.auto_ready_ids
+
+    # Auto-readied player 3 can still decline -> clears 3's grace while 4 keeps theirs
+    removed = session.decline_ready(3)
+    assert removed.user_id == 3
+    assert session.phase == PugPhase.QUEUE
+    assert 3 not in session.auto_ready_until
+    assert 4 in session.auto_ready_until
+
+
+def test_auto_ready_all_players_within_window_skips_ready_up() -> None:
+    session = PugSession(team_size=2, auto_ready_timeout=300)
+    players = _make_players(4)
+
+    for idx, p in enumerate(players[:3]):
+        assert session.add_player(p, now=1000.0 + idx * 10) == PugPhase.QUEUE
+    # 4th player joins within 5m -> all 4 auto-ready -> skips straight to CAPTAIN_VOLUNTEER
+    assert session.add_player(players[3], now=1050.0) == PugPhase.CAPTAIN_VOLUNTEER
+    assert session.auto_ready_until == {}
+    assert session.auto_ready_ids == set()
+
+    # Same with mode_vote_enabled=True -> skips straight to MODE_VOTE
+    vote_session = PugSession(
+        team_size=2, auto_ready_timeout=300, mode_vote_enabled=True
+    )
+    for idx, p in enumerate(players[:3]):
+        vote_session.add_player(p, now=2000.0 + idx)
+    assert vote_session.add_player(players[3], now=2010.0) == PugPhase.MODE_VOTE
+
