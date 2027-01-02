@@ -1508,6 +1508,7 @@ class PugCog(commands.Cog):
                         state.message_has_attachments = bool(grid_files)
                         state.v2_grid_filenames = list(grid_filenames)
                     state.last_edit_monotonic = time.monotonic()
+                    await self._sync_queue_fill_pings_unlocked(state)
                     self._schedule_presence_sync(
                         channel,
                         fallback_session=state.session,
@@ -1545,6 +1546,7 @@ class PugCog(commands.Cog):
             state.message_has_attachments = bool(grid_files)
             state.v2_grid_filenames = list(grid_filenames)
             state.last_edit_monotonic = time.monotonic()
+            await self._sync_queue_fill_pings_unlocked(state)
             self._schedule_presence_sync(
                 channel,
                 fallback_session=state.session,
@@ -1556,9 +1558,10 @@ class PugCog(commands.Cog):
         if state.message_is_v2:
             await self._delete_message_safely(state, channel_id=channel.id)
 
-        # Show compact winning-map + roll-marker result banner on BOOKING and LIVE embeds
+        # Show compact winning-map + roll-marker result banner on CAPTAIN_VOLUNTEER, BOOKING, and LIVE embeds
         want_result_banner = (
-            state.session.phase in (PugPhase.BOOKING, PugPhase.LIVE)
+            state.session.phase
+            in (PugPhase.CAPTAIN_VOLUNTEER, PugPhase.BOOKING, PugPhase.LIVE)
             and state.session.map_vote_result is not None
         )
         grid_filename: str | None = None
@@ -2307,6 +2310,7 @@ class PugCog(commands.Cog):
 
         if session.phase in (
             PugPhase.READY_UP,
+            PugPhase.MAP_VOTE,
             PugPhase.CAPTAIN_VOLUNTEER,
             PugPhase.CAPTAIN_CLASS_PICK,
         ):
@@ -2448,7 +2452,7 @@ class PugCog(commands.Cog):
             else:
                 await self._set_ping(channel, state, plan.ping)
 
-        if plan.phase in (PugPhase.MODE_VOTE, PugPhase.CAPTAIN_VOLUNTEER):
+        if plan.phase in (PugPhase.MODE_VOTE, PugPhase.MAP_VOTE):
             await self.planner.on_pug_started(channel.guild)
         if plan.should_book and state.phase_seq == plan.phase_seq:
             asyncio.create_task(self._book_and_go_live(channel, state))
@@ -2523,10 +2527,10 @@ class PugCog(commands.Cog):
                     refresh_next_q = True
                     if state.session.phase in (
                         PugPhase.MODE_VOTE,
-                        PugPhase.CAPTAIN_VOLUNTEER,
+                        PugPhase.MAP_VOTE,
                     ):
                         extra_parts = ["All players auto-readied"]
-                        if state.session.phase == PugPhase.CAPTAIN_VOLUNTEER:
+                        if state.session.phase == PugPhase.MAP_VOTE:
                             extra_parts.append(
                                 self._format_auto_mode_note(state.session)
                             )
@@ -3044,7 +3048,7 @@ class PugCog(commands.Cog):
                     auto_note = (
                         self._format_auto_mode_note(session)
                         if prev_phase == PugPhase.READY_UP
-                        and session.phase == PugPhase.CAPTAIN_VOLUNTEER
+                        and session.phase == PugPhase.MAP_VOTE
                         else None
                     )
                     plan = self._prepare_phase_locked(
@@ -3381,7 +3385,7 @@ class PugCog(commands.Cog):
                     new_phase = queue_state.session.release_queue_hold()
                     if new_phase != prev_phase:
                         auto_note: str | None = None
-                        if new_phase == PugPhase.CAPTAIN_VOLUNTEER:
+                        if new_phase == PugPhase.MAP_VOTE:
                             auto_note = (
                                 f"All players auto-readied • "
                                 f"{self._format_auto_mode_note(queue_state.session)}"
@@ -3397,7 +3401,7 @@ class PugCog(commands.Cog):
                 if new_phase in (
                     PugPhase.READY_UP,
                     PugPhase.MODE_VOTE,
-                    PugPhase.CAPTAIN_VOLUNTEER,
+                    PugPhase.MAP_VOTE,
                 ):
                     await self._promote_to_ready_up_and_open_next_queue(
                         channel, queue_state, plan
@@ -3612,7 +3616,7 @@ class PugCog(commands.Cog):
                 else:
                     if new_phase != prev_phase:
                         auto_note: str | None = None
-                        if new_phase == PugPhase.CAPTAIN_VOLUNTEER:
+                        if new_phase == PugPhase.MAP_VOTE:
                             auto_note = (
                                 f"All players auto-readied • "
                                 f"{self._format_auto_mode_note(state.session)}"
@@ -3641,7 +3645,7 @@ class PugCog(commands.Cog):
             if phase_plan.phase in (
                 PugPhase.READY_UP,
                 PugPhase.MODE_VOTE,
-                PugPhase.CAPTAIN_VOLUNTEER,
+                PugPhase.MAP_VOTE,
             ):
                 await self._promote_to_ready_up_and_open_next_queue(
                     channel, state, phase_plan
@@ -3798,7 +3802,7 @@ class PugCog(commands.Cog):
                     if new_phase != prev_phase:
                         auto_note = (
                             self._format_auto_mode_note(state.session)
-                            if new_phase == PugPhase.CAPTAIN_VOLUNTEER
+                            if new_phase == PugPhase.MAP_VOTE
                             else None
                         )
                         phase_plan = self._prepare_phase_locked(
@@ -5337,7 +5341,7 @@ class PugCog(commands.Cog):
             if session.phase != prev_phase:
                 auto_note = (
                     self._format_auto_mode_note(session)
-                    if session.phase == PugPhase.CAPTAIN_VOLUNTEER
+                    if session.phase == PugPhase.MAP_VOTE
                     else None
                 )
                 phase_plan = self._prepare_phase_locked(
@@ -5352,7 +5356,7 @@ class PugCog(commands.Cog):
             if phase_plan.phase in (
                 PugPhase.READY_UP,
                 PugPhase.MODE_VOTE,
-                PugPhase.CAPTAIN_VOLUNTEER,
+                PugPhase.MAP_VOTE,
             ):
                 await self._promote_to_ready_up_and_open_next_queue(
                     interaction.channel, state, phase_plan

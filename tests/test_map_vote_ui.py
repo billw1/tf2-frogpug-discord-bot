@@ -240,21 +240,30 @@ async def test_pug_cog_map_vote_strips_to_live_result_banner_lifecycle(
     assert isinstance(grid_msg.edit.call_args.kwargs["view"], MapVoteGridLayoutView)
     assert len(grid_msg.edit.call_args.kwargs["attachments"]) == 2
 
-    # 3. Transition MAP_VOTE -> BOOKING replaces V2 message with embed + result banner
+    # 3. Transition MAP_VOTE -> CAPTAIN_VOLUNTEER replaces V2 message with embed + result banner
     session.finalize_map_vote(rng=random.Random(3))
+    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
     await cog._refresh_message(channel, state)
     grid_msg.delete.assert_awaited_once()
     assert state.message_is_v2 is False
     assert state.result_banner_attached is True
-    booking_kwargs = channel.send.call_args.kwargs
-    booking_embed = booking_kwargs["embed"]
+    cap_kwargs = channel.send.call_args.kwargs
+    cap_embed = cap_kwargs["embed"]
+    assert cap_embed.title.startswith("Captains (0/2)")
+    assert "Weighted draw selected" in (cap_embed.description or "")
+    assert cap_kwargs["file"].filename == "map_vote_result.png"
+    assert cap_embed.image.url == "attachment://map_vote_result.png"
+
+    # 4. Transition to BOOKING and LIVE keeps draw summary and result banner visible
+    status_msg = state.message
+    session.phase = PugPhase.BOOKING
+    await cog._refresh_message(channel, state)
+    assert status_msg is not None
+    booking_embed = status_msg.edit.call_args.kwargs["embed"]
     assert booking_embed.title == "Starting Server..."
     assert "Weighted draw selected" in (booking_embed.description or "")
-    assert booking_kwargs["file"].filename == "map_vote_result.png"
     assert booking_embed.image.url == "attachment://map_vote_result.png"
 
-    # 4. Transition BOOKING -> LIVE keeps draw summary and result banner visible in LIVE
-    booking_msg = state.message
     session.mark_live(
         ServerInfo(
             reservation_id=1,
@@ -265,8 +274,7 @@ async def test_pug_cog_map_vote_strips_to_live_result_banner_lifecycle(
         )
     )
     await cog._refresh_message(channel, state)
-    assert booking_msg is not None
-    live_embed = booking_msg.edit.call_args.kwargs["embed"]
+    live_embed = status_msg.edit.call_args.kwargs["embed"]
     assert live_embed.title.startswith("Live —")
     assert "Weighted draw selected" in (live_embed.description or "")
     assert live_embed.image.url == "attachment://map_vote_result.png"

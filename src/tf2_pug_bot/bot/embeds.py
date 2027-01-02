@@ -544,7 +544,12 @@ def build_pug_embeds(
         )
 
     elif session.phase == PugPhase.CAPTAIN_VOLUNTEER:
-        desc_lines = [f"-# {_mode_draft_note(session)}", "Random fill if under 2"]
+        desc_lines = [f"-# {_mode_draft_note(session)}"]
+        if session.map_vote_result is not None:
+            desc_lines.append(format_map_vote_result_summary(session.map_vote_result))
+        elif session.selected_map:
+            desc_lines.append(f"🗺️ Map: **`{session.selected_map}`**")
+        desc_lines.append("Random fill if under 2")
         if timer:
             desc_lines.append(timer)
         embed = discord.Embed(
@@ -561,15 +566,17 @@ def build_pug_embeds(
             else "*None yet*"
         )
         embed.add_field(name="Volunteers", value=vols, inline=False)
+        if map_grid_attachment:
+            embed.set_image(url=f"attachment://{map_grid_attachment}")
 
     elif session.phase == PugPhase.CAPTAIN_CLASS_PICK:
-        desc_lines = [
-            f"-# {_mode_draft_note(session)}",
-            (
-                f"👑 **BLU:** {_mention_or_name(session.blu.captain_id, session)} • "
-                f"**RED:** {_mention_or_name(session.red.captain_id, session)}"
-            ),
-        ]
+        desc_lines = [f"-# {_mode_draft_note(session)}"]
+        if session.selected_map:
+            desc_lines.append(f"🗺️ Map: **`{session.selected_map}`**")
+        desc_lines.append(
+            f"👑 **BLU:** {_mention_or_name(session.blu.captain_id, session)} • "
+            f"**RED:** {_mention_or_name(session.red.captain_id, session)}"
+        )
         if timer:
             desc_lines.append(timer)
         embed = discord.Embed(
@@ -592,6 +599,8 @@ def build_pug_embeds(
         team = session.active_team
         pick_counter, order_strip = format_draft_order_bar(session)
         desc_lines: list[str] = [f"-# {_mode_draft_note(session)}"]
+        if session.selected_map:
+            desc_lines.append(f"🗺️ Map: **`{session.selected_map}`**")
         if session.can_draft_next_player():
             tier_label, eligible = session.eligible_draft_players()
             if tier_label:
@@ -680,16 +689,17 @@ def build_pug_embeds(
             description="\n".join(desc_parts),
             color=discord.Color.green(),
         )
-        embed.add_field(
-            name="🔵 BLU",
-            value=_format_team_roster(session.blu, session, class_emojis=class_emojis),
-            inline=True,
-        )
-        embed.add_field(
-            name="🔴 RED",
-            value=_format_team_roster(session.red, session, class_emojis=class_emojis),
-            inline=True,
-        )
+        if session.blu.roster or session.red.roster:
+            embed.add_field(
+                name="🔵 BLU",
+                value=_format_team_roster(session.blu, session, class_emojis=class_emojis),
+                inline=True,
+            )
+            embed.add_field(
+                name="🔴 RED",
+                value=_format_team_roster(session.red, session, class_emojis=class_emojis),
+                inline=True,
+            )
         if map_grid_attachment:
             embed.set_image(url=f"attachment://{map_grid_attachment}")
         else:

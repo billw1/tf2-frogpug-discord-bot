@@ -40,6 +40,25 @@ def _advance_to_mode_vote(session: PugSession, players: list[Player]) -> None:
     assert session.phase == PugPhase.MODE_VOTE
 
 
+def _advance_to_captain_volunteer(
+    session: PugSession,
+    players: list[Player],
+    *,
+    mode: PugMode = PugMode.UNRESTRICTED,
+) -> None:
+    _advance_to_mode_vote(session, players)
+    if mode == PugMode.RESTRICTED:
+        majority = (session.max_players // 2) + 1
+        for p in players[:majority]:
+            session.cast_mode_vote(p.user_id, PugMode.RESTRICTED)
+    else:
+        session.finalize_mode_vote()
+    assert session.phase == PugPhase.MAP_VOTE
+    assert session.mode == mode
+    session.finalize_map_vote(rng=random.Random(0))
+    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
+
+
 def test_parse_class_ban_roles() -> None:
     assert parse_class_ban_role("⛔scout") == TF2Class.SCOUT
     assert parse_class_ban_role("⛔Demo") == TF2Class.DEMOMAN
@@ -77,7 +96,7 @@ def test_mode_vote_tie_defaults_to_unrestricted() -> None:
     session.cast_mode_vote(3, PugMode.RESTRICTED)
     phase = session.cast_mode_vote(4, PugMode.UNRESTRICTED)
 
-    assert phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert phase == PugPhase.MAP_VOTE
     assert session.mode == PugMode.UNRESTRICTED
 
 
@@ -91,15 +110,14 @@ def test_mode_vote_early_majority_restricted() -> None:
     # 3 out of 4 is strict majority
     phase = session.cast_mode_vote(3, PugMode.RESTRICTED)
 
-    assert phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert phase == PugPhase.MAP_VOTE
     assert session.mode == PugMode.RESTRICTED
 
 
 def test_captain_volunteer_and_random_fallback() -> None:
     session = PugSession(team_size=2)
     players = _make_players(4)
-    _advance_to_mode_vote(session, players)
-    session.finalize_mode_vote()
+    _advance_to_captain_volunteer(session, players)
 
     # Only 1 volunteer; second should be filled randomly
     session.volunteer_captain(2)
@@ -123,8 +141,7 @@ def test_tadpole_cannot_volunteer_and_lower_tier_captain_gets_first_pick() -> No
             3: {"is_tadpole": True},
         },
     )
-    _advance_to_mode_vote(session, players)
-    session.finalize_mode_vote()
+    _advance_to_captain_volunteer(session, players)
 
     # Tadpole cannot volunteer as captain
     with pytest.raises(PugError):
@@ -146,8 +163,7 @@ def test_same_tier_captains_randomize_first_pick() -> None:
             4,
             overrides={1: {"is_experienced": True}, 2: {"is_experienced": True}},
         )
-        _advance_to_mode_vote(session, players)
-        session.finalize_mode_vote()
+        _advance_to_captain_volunteer(session, players)
         session.volunteer_captain(1)
         session.volunteer_captain(2, rng=random.Random(seed))
         assert session.blu.captain_id is not None
@@ -165,11 +181,7 @@ def test_restricted_captain_can_pick_any_class() -> None:
             3: {"is_tadpole": True},
         },
     )
-    _advance_to_mode_vote(session, players)
-    session.cast_mode_vote(1, PugMode.RESTRICTED)
-    session.cast_mode_vote(2, PugMode.RESTRICTED)
-    session.cast_mode_vote(3, PugMode.RESTRICTED)
-    assert session.mode == PugMode.RESTRICTED
+    _advance_to_captain_volunteer(session, players, mode=PugMode.RESTRICTED)
 
     session.volunteer_captain(1)
     session.volunteer_captain(2)
@@ -187,9 +199,7 @@ def test_restricted_captain_can_pick_any_class() -> None:
 def test_tadpole_demo_sniper_ban_applies_in_unrestricted_too() -> None:
     session = PugSession(team_size=2)
     players = _make_players(4, overrides={3: {"is_tadpole": True}})
-    _advance_to_mode_vote(session, players)
-    session.finalize_mode_vote()  # tie -> UNRESTRICTED
-    assert session.mode == PugMode.UNRESTRICTED
+    _advance_to_captain_volunteer(session, players, mode=PugMode.UNRESTRICTED)
 
     session.volunteer_captain(1)
     session.volunteer_captain(2, rng=random.Random(0))
@@ -222,10 +232,7 @@ def test_restricted_draft_priority_and_dynamic_tadpole_class_bans() -> None:
             5: {"banned_classes": frozenset({TF2Class.SCOUT, TF2Class.PYRO})},
         },
     )
-    _advance_to_mode_vote(session, players)
-    for uid in (1, 2, 3, 4):
-        session.cast_mode_vote(uid, PugMode.RESTRICTED)
-    assert session.mode == PugMode.RESTRICTED
+    _advance_to_captain_volunteer(session, players, mode=PugMode.RESTRICTED)
 
     session.volunteer_captain(1)
     session.volunteer_captain(2)
@@ -268,15 +275,14 @@ def test_restricted_draft_priority_and_dynamic_tadpole_class_bans() -> None:
     assert session.pending_player_id == 6
     session.pick_drafted_class(6, TF2Class.MEDIC)
 
-    assert session.phase == PugPhase.MAP_VOTE
+    assert session.phase == PugPhase.BOOKING
     assert session.medic_user_ids() == [6]
 
 
 def test_captain_override_on_draft_class_pick() -> None:
     session = PugSession(team_size=2)
     players = _make_players(4)
-    _advance_to_mode_vote(session, players)
-    session.finalize_mode_vote()
+    _advance_to_captain_volunteer(session, players)
     session.volunteer_captain(1)
     session.volunteer_captain(2)
     blu_cap = session.blu.captain_id
@@ -298,18 +304,6 @@ def test_map_vote_and_tie_break() -> None:
     players = _make_players(4)
     _advance_to_mode_vote(session, players)
     session.finalize_mode_vote()
-    session.volunteer_captain(1)
-    session.volunteer_captain(2)
-    blu_cap = session.blu.captain_id
-    assert blu_cap is not None
-    session.pick_captain_class(1, TF2Class.SCOUT)
-    session.pick_captain_class(2, TF2Class.SCOUT)
-    session.draft_player(blu_cap, 3)
-    session.pick_drafted_class(3, TF2Class.MEDIC)
-    # Player 4 is the only remaining unpicked player -> auto-drafted to RED
-    assert session.phase == PugPhase.DRAFT_CLASS_PICK
-    assert session.pending_player_id == 4
-    session.pick_drafted_class(4, TF2Class.MEDIC)
     assert session.phase == PugPhase.MAP_VOTE
 
     session.cast_map_vote(1, "pl_upward_f12")
@@ -317,7 +311,7 @@ def test_map_vote_and_tie_break() -> None:
     session.cast_map_vote(3, "pl_upward_f12")
     phase = session.cast_map_vote(4, "koth_product_final", rng=random.Random(1))
 
-    assert phase == PugPhase.BOOKING
+    assert phase == PugPhase.CAPTAIN_VOLUNTEER
     assert session.selected_map in {"pl_upward_f12", "koth_product_final"}
 
 
@@ -330,16 +324,6 @@ def test_weighted_map_vote_waits_for_all_players_and_applies_recency_decay() -> 
     players = _make_players(4)
     _advance_to_mode_vote(session, players)
     session.finalize_mode_vote()
-    session.volunteer_captain(1)
-    session.volunteer_captain(2)
-    blu_cap = session.blu.captain_id
-    assert blu_cap is not None
-    session.pick_captain_class(1, TF2Class.SCOUT)
-    session.pick_captain_class(2, TF2Class.SCOUT)
-    session.draft_player(blu_cap, 3)
-    session.pick_drafted_class(3, TF2Class.MEDIC)
-    assert session.pending_player_id == 4
-    session.pick_drafted_class(4, TF2Class.MEDIC)
     assert session.phase == PugPhase.MAP_VOTE
 
     # 3 out of 4 votes on the same map must NOT end early because player 4's vote still changes odds
@@ -359,7 +343,7 @@ def test_weighted_map_vote_waits_for_all_players_and_applies_recency_decay() -> 
 
     # Player 4 votes fresh map pl_vigil_rc10 -> upward weight = 3*0.5 = 1.5 (60%), vigil = 1*1.0 = 1.0 (40%)
     phase = session.cast_map_vote(4, "pl_vigil_rc10", rng=random.Random(1))
-    assert phase == PugPhase.BOOKING
+    assert phase == PugPhase.CAPTAIN_VOLUNTEER
     assert session.map_vote_result is not None
     res_by_name = {e.map_name: e for e in session.map_vote_result.entries}
     assert res_by_name["pl_upward_f12"].weight == pytest.approx(1.5)
@@ -386,7 +370,7 @@ def test_weighted_map_vote_zero_votes_timeout_respects_recency_decay() -> None:
 
     winner = session.finalize_map_vote(rng=random.Random(42))
     assert winner in session.map_pool
-    assert session.phase == PugPhase.BOOKING
+    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
     assert session.map_vote_result is not None
     assert session.map_vote_result.winner == winner
 
@@ -434,8 +418,7 @@ def test_auto_draft_player_priority_order() -> None:
             6: {"is_tadpole": True},
         },
     )
-    _advance_to_mode_vote(session, players)
-    session.finalize_mode_vote()  # UNRESTRICTED
+    _advance_to_captain_volunteer(session, players)  # UNRESTRICTED
     session.volunteer_captain(1)
     session.volunteer_captain(2)
     session.pick_captain_class(1, TF2Class.SCOUT)
@@ -467,9 +450,7 @@ def test_auto_draft_player_respects_restricted_tadpole_priority() -> None:
             5: {"is_experienced": True},
         },
     )
-    _advance_to_mode_vote(session, players)
-    for uid in (1, 2, 3, 4):
-        session.cast_mode_vote(uid, PugMode.RESTRICTED)
+    _advance_to_captain_volunteer(session, players, mode=PugMode.RESTRICTED)
     session.volunteer_captain(1)
     session.volunteer_captain(2)
     session.pick_captain_class(1, TF2Class.SCOUT)
@@ -483,8 +464,7 @@ def test_auto_draft_player_respects_restricted_tadpole_priority() -> None:
 def test_full_9v9_last_pick_auto_assigns_team_and_class() -> None:
     session = PugSession(team_size=9)
     players = _make_players(18)
-    _advance_to_mode_vote(session, players)
-    session.finalize_mode_vote()
+    _advance_to_captain_volunteer(session, players)
     session.volunteer_captain(1)
     session.volunteer_captain(2)
     session.pick_captain_class(1, TF2Class.SCOUT)
@@ -506,11 +486,11 @@ def test_full_9v9_last_pick_auto_assigns_team_and_class() -> None:
     assert session.red.open_classes() == [TF2Class.SPY]
 
     # In default snake draft, pick #15 is RED and pick #16 is BLU.
-    # RED captain drafts player 17 -> auto-assigned RED Spy AND player 18 auto-assigned BLU Spy -> MAP_VOTE!
+    # RED captain drafts player 17 -> auto-assigned RED Spy AND player 18 auto-assigned BLU Spy -> BOOKING!
     assert session.active_team.name == "RED"
     assert session.red.captain_id is not None
     phase = session.draft_player(session.red.captain_id, 17)
-    assert phase == PugPhase.MAP_VOTE
+    assert phase == PugPhase.BOOKING
     assert session.red.class_of(17) == TF2Class.SPY
     assert session.blu.class_of(18) == TF2Class.SPY
     assert session.unpicked_ids == []
@@ -519,8 +499,7 @@ def test_full_9v9_last_pick_auto_assigns_team_and_class() -> None:
 def test_snake_draft_16_pick_order() -> None:
     session = PugSession(team_size=9, draft_order=DraftOrder.SNAKE)
     players = _make_players(18)
-    _advance_to_mode_vote(session, players)
-    session.finalize_mode_vote()
+    _advance_to_captain_volunteer(session, players)
     session.volunteer_captain(1)
     session.volunteer_captain(2)
     session.pick_captain_class(1, TF2Class.SCOUT)
@@ -545,14 +524,13 @@ def test_snake_draft_16_pick_order() -> None:
         "BLU", "RED", "RED", "BLU",
         "BLU", "RED", "RED", "BLU",
     ]
-    assert session.phase == PugPhase.MAP_VOTE
+    assert session.phase == PugPhase.BOOKING
 
 
 def test_alternating_draft_order_option() -> None:
     session = PugSession(team_size=9, draft_order=DraftOrder.ALTERNATING)
     players = _make_players(18)
-    _advance_to_mode_vote(session, players)
-    session.finalize_mode_vote()
+    _advance_to_captain_volunteer(session, players)
     session.volunteer_captain(1)
     session.volunteer_captain(2)
     session.pick_captain_class(1, TF2Class.SCOUT)
@@ -571,7 +549,7 @@ def test_alternating_draft_order_option() -> None:
     observed_order.append("BLU" if session.blu.class_of(18) == TF2Class.SPY else "RED")
 
     assert observed_order == ["BLU", "RED"] * 8
-    assert session.phase == PugPhase.MAP_VOTE
+    assert session.phase == PugPhase.BOOKING
 
 
 @pytest.mark.parametrize(
@@ -619,10 +597,7 @@ def test_restricted_snake_odd_tadpole_compensation(
     overrides = {uid: {"is_tadpole": True} for uid in range(3, 3 + tadpole_count)}
     session = PugSession(team_size=9, draft_order=DraftOrder.SNAKE)
     players = _make_players(18, overrides=overrides)
-    _advance_to_mode_vote(session, players)
-    for uid in range(1, 11):
-        session.cast_mode_vote(uid, PugMode.RESTRICTED)
-    assert session.mode == PugMode.RESTRICTED
+    _advance_to_captain_volunteer(session, players, mode=PugMode.RESTRICTED)
 
     session.volunteer_captain(1)
     session.volunteer_captain(2)
@@ -653,7 +628,7 @@ def test_restricted_snake_odd_tadpole_compensation(
             allowed, _ = session.eligible_classes_for(target, team)
             session.pick_drafted_class(target.user_id, allowed[0], team_name=tname)
 
-    # If the 16th pick was auto-assigned directly to MAP_VOTE (1 open class), append its team
+    # If the 16th pick was auto-assigned directly to BOOKING (1 open class), append its team
     if len(observed_order) == 15:
         last_team = "BLU" if session.blu.class_of(18) is not None else "RED"
         observed_order.append(last_team)
@@ -661,7 +636,7 @@ def test_restricted_snake_odd_tadpole_compensation(
     assert observed_order == expected_order
     assert len(session.blu.roster) == 9
     assert len(session.red.roster) == 9
-    assert session.phase == PugPhase.MAP_VOTE
+    assert session.phase == PugPhase.BOOKING
 
 
 def test_cross_team_overlap_and_restricted_tadpole_sync() -> None:
@@ -669,8 +644,7 @@ def test_cross_team_overlap_and_restricted_tadpole_sync() -> None:
     # BLU's pickee is still choosing their class; RED then pauses before Pick #3.
     session = PugSession(team_size=9, draft_order=DraftOrder.SNAKE)
     players = _make_players(18)
-    _advance_to_mode_vote(session, players)
-    session.finalize_mode_vote()
+    _advance_to_captain_volunteer(session, players)
     session.volunteer_captain(1)
     session.volunteer_captain(2)
     blu_cap = session.blu.captain_id
@@ -707,9 +681,7 @@ def test_cross_team_overlap_and_restricted_tadpole_sync() -> None:
     # until BOTH Tadpoles finish choosing their classes!
     r_session = PugSession(team_size=9, draft_order=DraftOrder.SNAKE)
     r_players = _make_players(18, overrides={3: {"is_tadpole": True}, 4: {"is_tadpole": True}})
-    _advance_to_mode_vote(r_session, r_players)
-    for uid in range(1, 11):
-        r_session.cast_mode_vote(uid, PugMode.RESTRICTED)
+    _advance_to_captain_volunteer(r_session, r_players, mode=PugMode.RESTRICTED)
     r_session.volunteer_captain(1)
     r_session.volunteer_captain(2)
     r_blu = r_session.blu.captain_id
@@ -733,8 +705,7 @@ def test_cross_team_overlap_and_restricted_tadpole_sync() -> None:
 def test_auto_pick_marks_dice_and_auto_picks_drafted_class() -> None:
     session = PugSession(team_size=2)
     players = _make_players(4, overrides={3: {"is_experienced": True}})
-    _advance_to_mode_vote(session, players)
-    session.finalize_mode_vote()
+    _advance_to_captain_volunteer(session, players)
     session.volunteer_captain(1)
     session.volunteer_captain(2)
     session.pick_captain_class(1, TF2Class.SCOUT)
@@ -763,9 +734,7 @@ def test_priority_tier_enforcement_and_single_option_auto_skip() -> None:
             4: {"is_tadpole": True},
         },
     )
-    _advance_to_mode_vote(session, players)
-    for uid in range(1, 6):
-        session.cast_mode_vote(uid, PugMode.RESTRICTED)
+    _advance_to_captain_volunteer(session, players, mode=PugMode.RESTRICTED)
     session.volunteer_captain(1)
     session.volunteer_captain(2)
     blu_cap = session.blu.captain_id
@@ -803,8 +772,7 @@ def test_auto_assigns_single_eligible_class_when_multiple_open() -> None:
     # Case 1: Tadpole drafted to a team with only Demo, Sniper, and Medic open -> auto-assigned Medic
     session = PugSession(team_size=9)
     players = _make_players(18, overrides={17: {"is_tadpole": True}})
-    _advance_to_mode_vote(session, players)
-    session.finalize_mode_vote()  # UNRESTRICTED (Tadpoles still can't pick Demo/Sniper)
+    _advance_to_captain_volunteer(session, players)  # UNRESTRICTED (Tadpoles still can't pick Demo/Sniper)
     session.volunteer_captain(1)
     session.volunteer_captain(2)
     session.pick_captain_class(1, TF2Class.SCOUT)
@@ -847,9 +815,7 @@ def test_auto_assigns_single_eligible_class_when_multiple_open() -> None:
             11: {"banned_classes": frozenset({TF2Class.SCOUT, TF2Class.PYRO, TF2Class.HEAVY})},
         },
     )
-    _advance_to_mode_vote(r_session, r_players)
-    for uid in range(1, 11):
-        r_session.cast_mode_vote(uid, PugMode.RESTRICTED)
+    _advance_to_captain_volunteer(r_session, r_players, mode=PugMode.RESTRICTED)
     r_session.volunteer_captain(1)
     r_session.volunteer_captain(2)
     r_blu = r_session.blu.captain_id
@@ -914,8 +880,7 @@ def test_non_tadpole_forced_onto_demo_or_sniper_to_protect_remaining_tadpoles() 
             18: {"is_tadpole": True},
         },
     )
-    _advance_to_mode_vote(session, players)
-    session.finalize_mode_vote()  # UNRESTRICTED
+    _advance_to_captain_volunteer(session, players)  # UNRESTRICTED
     session.volunteer_captain(1)
     session.volunteer_captain(2)
     session.pick_captain_class(1, TF2Class.SCOUT)
@@ -1045,7 +1010,7 @@ def test_auto_mode_selection_skips_mode_vote_by_default(
     for p in players:
         session.mark_ready(p.user_id)
 
-    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert session.phase == PugPhase.MAP_VOTE
     assert session.mode == expected_mode
 
 
@@ -1059,7 +1024,7 @@ def test_auto_mode_respects_custom_restricted_max_tadpoles() -> None:
     for p in players:
         session.mark_ready(p.user_id)
 
-    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert session.phase == PugPhase.MAP_VOTE
     assert session.mode == PugMode.UNRESTRICTED
 
 
@@ -1077,6 +1042,8 @@ def test_captain_banned_cannot_volunteer_or_be_randomly_picked() -> None:
         session.add_player(p)
     for p in players:
         session.mark_ready(p.user_id)
+    assert session.phase == PugPhase.MAP_VOTE
+    session.finalize_map_vote(rng=random.Random(0))
     assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
 
     # Captain-banned players cannot volunteer
@@ -1106,6 +1073,7 @@ def test_captain_fallback_prefers_tadpoles_over_captain_banned_and_survives_all_
         session.add_player(p)
     for p in players:
         session.mark_ready(p.user_id)
+    session.finalize_map_vote(rng=random.Random(0))
 
     blu_cap, red_cap = session.finalize_captains(rng=random.Random(7))
     assert {blu_cap.user_id, red_cap.user_id} == {3, 4}
@@ -1125,6 +1093,7 @@ def test_captain_fallback_prefers_tadpoles_over_captain_banned_and_survives_all_
         all_banned.add_player(p)
     for p in banned_players:
         all_banned.mark_ready(p.user_id)
+    all_banned.finalize_map_vote(rng=random.Random(0))
 
     b_cap, r_cap = all_banned.finalize_captains(rng=random.Random(7))
     assert {b_cap.user_id, r_cap.user_id} == {1, 2}
@@ -1137,6 +1106,7 @@ def test_sync_player_removes_newly_captain_banned_volunteer() -> None:
         session.add_player(p)
     for p in players:
         session.mark_ready(p.user_id)
+    session.finalize_map_vote(rng=random.Random(0))
 
     session.volunteer_captain(1)
     assert session.captain_volunteers == [1]
@@ -1187,7 +1157,7 @@ def test_auto_ready_from_join_and_ready_with_expiry_and_no_self_extend() -> None
     assert 3 not in session.ready_ids
 
     # Player 3 manually clicks Ready -> completes ready-up and clears auto-ready memory
-    assert session.mark_ready(3, now=760.0) == PugPhase.CAPTAIN_VOLUNTEER
+    assert session.mark_ready(3, now=760.0) == PugPhase.MAP_VOTE
     assert session.auto_ready_until == {}
     assert session.auto_ready_ids == set()
 
@@ -1230,8 +1200,8 @@ def test_auto_ready_all_players_within_window_skips_ready_up() -> None:
 
     for idx, p in enumerate(players[:3]):
         assert session.add_player(p, now=1000.0 + idx * 10) == PugPhase.QUEUE
-    # 4th player joins within 5m -> all 4 auto-ready -> skips straight to CAPTAIN_VOLUNTEER
-    assert session.add_player(players[3], now=1050.0) == PugPhase.CAPTAIN_VOLUNTEER
+    # 4th player joins within 5m -> all 4 auto-ready -> skips straight to MAP_VOTE
+    assert session.add_player(players[3], now=1050.0) == PugPhase.MAP_VOTE
     assert session.auto_ready_until == {}
     assert session.auto_ready_ids == set()
 

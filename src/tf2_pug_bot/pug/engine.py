@@ -216,14 +216,16 @@ class PugSession:
             self.phase = PugPhase.MODE_VOTE
         else:
             self.mode = self.resolve_auto_mode()
-            self.captain_volunteers.clear()
-            self.phase = PugPhase.CAPTAIN_VOLUNTEER
+            self.map_votes.clear()
+            self.selected_map = None
+            self.map_vote_result = None
+            self.phase = PugPhase.MAP_VOTE
         return self.phase
 
     def mark_ready(
         self, user_id: int, *, now: float | None = None
     ) -> PugPhase:
-        """Mark a queued player ready; advances to MODE_VOTE or CAPTAIN_VOLUNTEER when all are ready."""
+        """Mark a queued player ready; advances to MODE_VOTE or MAP_VOTE when all are ready."""
         if self.phase != PugPhase.READY_UP:
             raise PugError("Ready-up is not active.")
         if user_id not in self.players:
@@ -300,7 +302,7 @@ class PugSession:
         return restricted, unrestricted
 
     def finalize_mode_vote(self) -> PugMode:
-        """Tally mode votes (ties default to UNRESTRICTED) and enter CAPTAIN_VOLUNTEER."""
+        """Tally mode votes (ties default to UNRESTRICTED) and enter MAP_VOTE."""
         if self.phase != PugPhase.MODE_VOTE:
             return self.mode
         restricted, unrestricted = self.mode_vote_counts()
@@ -308,8 +310,10 @@ class PugSession:
             self.mode = PugMode.RESTRICTED
         else:
             self.mode = PugMode.UNRESTRICTED
-        self.captain_volunteers.clear()
-        self.phase = PugPhase.CAPTAIN_VOLUNTEER
+        self.map_votes.clear()
+        self.selected_map = None
+        self.map_vote_result = None
+        self.phase = PugPhase.MAP_VOTE
         return self.mode
 
     # ------------------------------------------------------------------
@@ -728,9 +732,7 @@ class PugSession:
             )
 
         if not self.unpicked_ids and not self.pending_class_picks:
-            self.phase = PugPhase.MAP_VOTE
-            self.map_votes.clear()
-            self.map_vote_result = None
+            self.phase = PugPhase.BOOKING
             return self.phase
 
         if self.unpicked_ids:
@@ -947,7 +949,7 @@ class PugSession:
         ]
 
     def finalize_map_vote(self, rng: random.Random | None = None) -> str:
-        """Draw the winning map using weighted odds and enter BOOKING."""
+        """Draw the winning map using weighted odds and enter CAPTAIN_VOLUNTEER."""
         if self.phase != PugPhase.MAP_VOTE:
             raise PugError("Map voting is not active.")
         if not self.map_pool:
@@ -975,7 +977,8 @@ class PugSession:
             winner_multiplier=winner_entry.multiplier,
             entries=tuple(entries),
         )
-        self.phase = PugPhase.BOOKING
+        self.captain_volunteers.clear()
+        self.phase = PugPhase.CAPTAIN_VOLUNTEER
         return winner_entry.map_name
 
     # ------------------------------------------------------------------
@@ -1015,6 +1018,8 @@ class PugSession:
 
         if out_user_id in self.captain_volunteers:
             self.captain_volunteers.remove(out_user_id)
+
+        self.map_votes.pop(out_user_id, None)
 
         if out_user_id in self.unpicked_ids:
             idx = self.unpicked_ids.index(out_user_id)

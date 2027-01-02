@@ -246,17 +246,34 @@ async def test_full_9v9_prod_lifecycle_end_to_end_under_strict_discord_contracts
         )
         assert len(cog.channels[channel.id].session.players) == 2
 
-        # 4. All 18 players ready up concurrently (plus duplicate clicks)
+        # 4. All 18 players ready up concurrently (plus duplicate clicks) -> MAP_VOTE
         ready_calls = [
             cog.handle_ready(_inter(m), channel.id) for m in pug_members
         ] + [
             cog.handle_ready(_inter(m), channel.id) for m in pug_members[:6]
         ]
         await asyncio.gather(*ready_calls)
-        assert live_state.session.phase == PugPhase.CAPTAIN_VOLUNTEER
+        assert live_state.session.phase == PugPhase.MAP_VOTE
         assert live_state.session.mode == PugMode.RESTRICTED
+        assert live_state.message is not None
+        assert live_state.message.is_v2 is True
 
-        # 5. Tadpole & Captain Banned are rejected; 2 eligible captains volunteer
+        # 5. All 18 players vote on maps concurrently -> CAPTAIN_VOLUNTEER (with result banner!)
+        await asyncio.gather(
+            *(
+                cog.handle_map_vote(
+                    _inter(m), channel.id, DEFAULT_MAP_POOL[idx % len(DEFAULT_MAP_POOL)]
+                )
+                for idx, m in enumerate(pug_members)
+            )
+        )
+        assert live_state.session.phase == PugPhase.CAPTAIN_VOLUNTEER
+        assert live_state.session.selected_map in DEFAULT_MAP_POOL
+        assert live_state.message is not None
+        assert live_state.message.is_v2 is False
+        assert live_state.result_banner_attached is True
+
+        # 6. Tadpole & Captain Banned are rejected; 2 eligible captains volunteer
         tadpole = pug_members[0]
         cap_banned = pug_members[2]
         cap_1 = pug_members[4]
@@ -271,7 +288,7 @@ async def test_full_9v9_prod_lifecycle_end_to_end_under_strict_discord_contracts
         )
         assert live_state.session.phase == PugPhase.CAPTAIN_CLASS_PICK
 
-        # 6. Both captains pick classes CONCURRENTLY -> transitions to DRAFT_PLAYER_PICK
+        # 7. Both captains pick classes CONCURRENTLY -> transitions to DRAFT_PLAYER_PICK
         #    (Exact scenario that crashed prod on Pool (16) > 1024 chars!)
         blu_cap = guild.get_member(live_state.session.blu.captain_id)
         red_cap = guild.get_member(live_state.session.red.captain_id)
@@ -289,7 +306,7 @@ async def test_full_9v9_prod_lifecycle_end_to_end_under_strict_discord_contracts
         pool_desc = live_state.message.embeds[1].description or ""
         assert 1024 < len(pool_desc) <= 4096
 
-        # 7. Drive all 16 draft picks + class picks through PugCog handlers
+        # 8. Drive all 16 draft picks + class picks through PugCog handlers -> BOOKING -> LIVE
         steps = 0
         while live_state.session.phase in (
             PugPhase.DRAFT_PLAYER_PICK,
@@ -319,21 +336,8 @@ async def test_full_9v9_prod_lifecycle_end_to_end_under_strict_discord_contracts
                     _inter(picker), channel.id, allowed[0], team_name=tname
                 )
 
-        assert live_state.session.phase == PugPhase.MAP_VOTE
         assert len(live_state.session.blu.roster) == 9
         assert len(live_state.session.red.roster) == 9
-        assert live_state.message is not None
-        assert live_state.message.is_v2 is True
-
-        # 8. All 18 players vote on maps concurrently -> BOOKING -> LIVE
-        await asyncio.gather(
-            *(
-                cog.handle_map_vote(
-                    _inter(m), channel.id, DEFAULT_MAP_POOL[idx % len(DEFAULT_MAP_POOL)]
-                )
-                for idx, m in enumerate(pug_members)
-            )
-        )
 
         # Wait for async _book_and_go_live task to finish
         deadline = asyncio.get_running_loop().time() + 5.0
@@ -462,16 +466,33 @@ async def test_concurrent_spam_storms_under_latency_coalesce_and_avoid_webhooks(
         await asyncio.gather(*mode_tasks)
         await _wait_for_cog_background(cog, channel.id)
         mode_storm_edits = channel.total_edits - edits_before
-        assert live_state.session.phase == PugPhase.CAPTAIN_VOLUNTEER
+        assert live_state.session.phase == PugPhase.MAP_VOTE
         assert mode_storm_edits <= 8
 
-        # Storm 4: All 18 players mash Captain Volunteer simultaneously
+        # Storm 4: 54 concurrent map votes -> CAPTAIN_VOLUNTEER
+        edits_before = channel.total_edits
+        map_tasks = [
+            cog.handle_map_vote(
+                _inter(m),
+                channel.id,
+                DEFAULT_MAP_POOL[(idx + rep) % len(DEFAULT_MAP_POOL)],
+            )
+            for rep in range(3)
+            for idx, m in enumerate(pug_members)
+        ]
+        await asyncio.gather(*map_tasks)
+        await _wait_for_cog_background(cog, channel.id)
+        map_storm_edits = channel.total_edits - edits_before
+        assert live_state.session.phase == PugPhase.CAPTAIN_VOLUNTEER
+        assert map_storm_edits <= 8
+
+        # Storm 5: All 18 players mash Captain Volunteer simultaneously
         await asyncio.gather(
             *(cog.handle_captain_volunteer(_inter(m), channel.id) for m in pug_members)
         )
         assert live_state.session.phase == PugPhase.CAPTAIN_CLASS_PICK
 
-        # Storm 5: Both captains mash class picks simultaneously (including duplicate picks)
+        # Storm 6: Both captains mash class picks simultaneously (including duplicate picks)
         blu_cap = guild.get_member(live_state.session.blu.captain_id)
         red_cap = guild.get_member(live_state.session.red.captain_id)
         await asyncio.gather(
@@ -482,7 +503,7 @@ async def test_concurrent_spam_storms_under_latency_coalesce_and_avoid_webhooks(
         )
         assert live_state.session.phase == PugPhase.DRAFT_PLAYER_PICK
 
-        # Fast-forward draft to MAP_VOTE and run Storm 6: 54 concurrent map votes
+        # Fast-forward draft to BOOKING -> LIVE
         while live_state.session.phase in (
             PugPhase.DRAFT_PLAYER_PICK,
             PugPhase.DRAFT_CLASS_PICK,
@@ -504,23 +525,8 @@ async def test_concurrent_spam_storms_under_latency_coalesce_and_avoid_webhooks(
                 await cog.handle_draft_class_pick(
                     _inter(picker), channel.id, allowed[0], team_name=tname
                 )
-        assert live_state.session.phase == PugPhase.MAP_VOTE
-
-        edits_before = channel.total_edits
-        map_tasks = [
-            cog.handle_map_vote(
-                _inter(m),
-                channel.id,
-                DEFAULT_MAP_POOL[(idx + rep) % len(DEFAULT_MAP_POOL)],
-            )
-            for rep in range(3)
-            for idx, m in enumerate(pug_members)
-        ]
-        await asyncio.gather(*map_tasks)
         await _wait_for_cog_background(cog, channel.id)
-        map_storm_edits = channel.total_edits - edits_before
         assert live_state.session.phase in (PugPhase.BOOKING, PugPhase.LIVE)
-        assert map_storm_edits <= 8
 
         # Every single interaction across ~200+ concurrent spam clicks:
         # acknowledged cleanly, zero webhook followups, well under Discord's 3s limit
@@ -1136,6 +1142,8 @@ async def test_sim_fill_produces_prod_like_roster_and_exercises_draft_pool_chunk
         # multi-field Pool (16) chunking (>1024 raw chars) while staying Discord-valid.
         for uid in list(sess.players.keys()):
             sess.mark_ready(uid)
+        assert sess.phase == PugPhase.MAP_VOTE
+        sess.finalize_map_vote()
         assert sess.phase == PugPhase.CAPTAIN_VOLUNTEER
         sess.finalize_captains()
         assert sess.phase == PugPhase.CAPTAIN_CLASS_PICK

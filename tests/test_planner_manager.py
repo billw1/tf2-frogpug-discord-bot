@@ -1261,11 +1261,11 @@ async def test_queue_fill_ping_edits_live_across_joins_ready_up_revert_and_cance
     assert state.session.phase == PugPhase.QUEUE
     assert fill_msg.content == "<@&555> **1 more** needed in <#11> (3/4)\n<@99>"
 
-    # 5) Player 4 rejoins & all 4 ready -> enters CAPTAIN_VOLUNTEER -> fill ping marks PUG full — match starting and stops tracking
+    # 5) Player 4 rejoins & all 4 ready -> enters MAP_VOTE -> fill ping marks PUG full — match starting and stops tracking
     await cog.handle_join(_inter(_make_member(4)), 11)
     for uid in (1, 2, 3, 4):
         await cog.handle_ready(_inter(_make_member(uid)), 11)
-    assert state.session.phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert state.session.phase == PugPhase.MAP_VOTE
     assert (
         fill_msg.content
         == "<@&555> ✅ **PUG full** in <#11> (4/4) — match starting\n<@99>"

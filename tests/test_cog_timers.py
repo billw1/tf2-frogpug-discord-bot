@@ -1705,22 +1705,21 @@ async def test_ready_up_18_player_spam_storm_coalesces_edits_and_never_uses_webh
     assert outsider_errors == 1
     assert outsider_defers == 19
 
-    # 18th player clicks Ready -> transitions immediately to CAPTAIN_VOLUNTEER (mode_vote default off)
-    edits_before_18 = pug_msg.edit.await_count
+    # 18th player clicks Ready -> transitions immediately to MAP_VOTE (mode_vote default off)
     inter_18 = _make_fake_interaction(channel, _make_fake_member(18, "Player18"))
     await cog.handle_ready(inter_18, channel.id)
-    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
-    assert pug_msg.edit.await_count == edits_before_18 + 1
+    assert session.phase == PugPhase.MAP_VOTE
+    assert state.message_is_v2 is True
 
-    # Late Ready clicks after phase moved to CAPTAIN_VOLUNTEER never trigger edits or followup webhook calls
-    edits_after_mode = pug_msg.edit.await_count
+    # Late Ready clicks after phase moved to MAP_VOTE never trigger edits or followup webhook calls
+    edits_after_mode = state.message.edit.await_count
     late_interactions = [
         _make_fake_interaction(channel, _make_fake_member(uid, f"Player{uid}"))
         for uid in range(1, 11)
         for _ in range(3)
     ]
     await asyncio.gather(*(cog.handle_ready(i, channel.id) for i in late_interactions))
-    assert pug_msg.edit.await_count == edits_after_mode
+    assert state.message.edit.await_count == edits_after_mode
     assert all(i.followup.send.await_count == 0 for i in late_interactions)
     # Each of the 10 users gets at most 1 error notice despite 3 spam clicks each
     assert sum(i.response.send_message.await_count for i in late_interactions) == 10
@@ -2316,7 +2315,7 @@ async def test_ready_up_auto_mode_and_draft_ui_mode_notes(tmp_path: Path) -> Non
         history=PugHistoryStore(tmp_path / "history.json"),
     )
 
-    # 3 Tadpoles -> auto-selects Restricted and skips MODE_VOTE
+    # 3 Tadpoles -> auto-selects Restricted and skips MODE_VOTE straight to MAP_VOTE
     state = await cog.open_new_queue(channel)
     session = state.session
     assert session.mode_vote_enabled is False
@@ -2328,23 +2327,30 @@ async def test_ready_up_auto_mode_and_draft_ui_mode_notes(tmp_path: Path) -> Non
     await cog.handle_ready(
         _make_fake_interaction(channel, _make_fake_member(6, "P6")), channel.id
     )
-    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert session.phase == PugPhase.MAP_VOTE
     assert session.mode == PugMode.RESTRICTED
-    last_embed = state.message.edit.await_args.kwargs["embed"]
-    assert "Auto-mode: Restricted (3 Tadpoles)" in (last_embed.footer.text or "")
-    assert "Tadpoles drafted first" in (last_embed.description or "")
-    assert "bans active on Tadpoles' classes" in (last_embed.description or "")
+    assert state.message_is_v2 is True
 
-    # Draft embed shows mode-effect notes for both Restricted & Unrestricted
+    # Finalize map vote -> CAPTAIN_VOLUNTEER shows winning map & mode-effect notes
+    await cog._on_map_vote_timeout(channel, state)
+    assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
+    cap_vol_embed = build_pug_embed(session)
+    assert "Tadpoles drafted first" in (cap_vol_embed.description or "")
+    assert "bans active on Tadpoles' classes" in (cap_vol_embed.description or "")
+    assert (session.selected_map or "") in (cap_vol_embed.description or "")
+
+    # Draft embed shows winning map & mode-effect notes for both Restricted & Unrestricted
     session.finalize_captains()
     cap_embed = build_pug_embed(session)
     assert "Tadpoles drafted first" in (cap_embed.description or "")
     assert "Tadpoles can't play Demo/Sniper" in (cap_embed.description or "")
+    assert (session.selected_map or "") in (cap_embed.description or "")
 
     session.phase = PugPhase.DRAFT_PLAYER_PICK
     draft_res_embed = build_pug_embed(session)
     assert "Tadpoles drafted first" in (draft_res_embed.description or "")
     assert "bans active on Tadpoles' classes" in (draft_res_embed.description or "")
+    assert (session.selected_map or "") in (draft_res_embed.description or "")
 
     session.mode = PugMode.UNRESTRICTED
     draft_unres_embed = build_pug_embed(session)
@@ -2421,6 +2427,8 @@ async def test_captain_banned_role_parsing_live_sync_and_volunteer_rejection(
         session.add_player(Player(uid, f"P{uid}"))
     for uid in (1, 2, 3, 4):
         session.mark_ready(uid)
+    assert session.phase == PugPhase.MAP_VOTE
+    session.finalize_map_vote()
     assert session.phase == PugPhase.CAPTAIN_VOLUNTEER
 
     msg = MagicMock()
@@ -3142,19 +3150,18 @@ async def test_auto_ready_pings_only_unready_renders_badge_and_handles_manual_cl
     assert 3 not in state.session.auto_ready_ids
     assert state.session.auto_ready_until[3] > prev_deadline
 
-    # Unready players 1 & 2 click Ready -> advances to CAPTAIN_VOLUNTEER with NO extra ping
+    # Unready players 1 & 2 click Ready -> advances to MAP_VOTE (sending Map Vote V2 message + ping)
     await cog.handle_ready(
         _make_fake_interaction(channel, _make_fake_member(1, "Old1")),
         channel.id,
     )
-    sent_before_pass = len(sent_messages)
     await cog.handle_ready(
         _make_fake_interaction(channel, _make_fake_member(2, "Old2")),
         channel.id,
     )
-    assert state.session.phase == PugPhase.CAPTAIN_VOLUNTEER
-    assert state.ping_message is None
-    assert len(sent_messages) == sent_before_pass  # no extra ping sent!
+    assert state.session.phase == PugPhase.MAP_VOTE
+    assert state.ping_message is not None
+    assert "Map vote!" in state.ping_message._send_args[0]
 
     await cog.cog_unload()
 
@@ -3214,17 +3221,16 @@ async def test_auto_ready_all_recent_joins_skip_ready_up_and_open_next_queue(
             channel.id,
         )
 
-    # All 4 joined within 5m -> skips READY_UP straight to CAPTAIN_VOLUNTEER!
+    # All 4 joined within 5m -> skips READY_UP straight to MAP_VOTE!
     assert cog.live_matches[channel.id] is state
-    assert state.session.phase == PugPhase.CAPTAIN_VOLUNTEER
-    assert state.ping_message is None
+    assert state.session.phase == PugPhase.MAP_VOTE
+    assert state.message_is_v2 is True
+    assert state.ping_message is not None
+    assert "Map vote!" in state.ping_message._send_args[0]
     next_q = cog.channels[channel.id]
     assert next_q is not state
     assert next_q.session.phase == PugPhase.QUEUE
     assert next_q.session.defer_ready_up is True
-    cap_embed = state.message._send_kwargs["embed"]
-    assert "Captains (0/2)" in (cap_embed.title or "")
-    assert "All players auto-readied" in (cap_embed.footer.text or "")
     cog.planner.on_pug_started.assert_awaited_once_with(channel.guild)
 
     await cog.cog_unload()
@@ -3307,7 +3313,7 @@ async def test_auto_ready_next_queue_backfill_preserves_original_join_time(
     assert "<@3>" in pug_state.ping_message._send_args[0]
     assert "<@1>" not in pug_state.ping_message._send_args[0]
 
-    # P3 clicks Ready, then P10 declines -> fresh P11 backfills -> all 4 (1, 2, 3, 11) auto-ready -> CAPTAIN_VOLUNTEER!
+    # P3 clicks Ready, then P10 declines -> fresh P11 backfills -> all 4 (1, 2, 3, 11) auto-ready -> MAP_VOTE!
     await cog.handle_ready(
         _make_fake_interaction(channel, _make_fake_member(3, "P3")),
         channel.id,
@@ -3316,9 +3322,10 @@ async def test_auto_ready_next_queue_backfill_preserves_original_join_time(
         _make_fake_interaction(channel, _make_fake_member(10, "StaleNext10")),
         channel.id,
     )
-    assert pug_state.session.phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert pug_state.session.phase == PugPhase.MAP_VOTE
     assert set(pug_state.session.players.keys()) == {1, 2, 3, 11}
-    assert pug_state.ping_message is None
+    assert pug_state.ping_message is not None
+    assert "Map vote!" in pug_state.ping_message._send_args[0]
 
     await cog.cog_unload()
 
