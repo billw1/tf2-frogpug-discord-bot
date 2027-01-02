@@ -62,7 +62,10 @@ class PlanManager:
         self._io_locks: dict[str, asyncio.Lock] = {}
         self._event_locks: dict[str, asyncio.Lock] = {}
         self._messages: dict[str, discord.Message] = {}
+        self._announcement_messages: dict[str, discord.Message] = {}
+        self._announcement_last_key: dict[str, tuple[int, tuple[int, ...]]] = {}
         self._fill_ping_messages: dict[str, list[discord.Message]] = {}
+        self._fill_ping_last_content: dict[str, str] = {}
         self._last_open_slots: dict[str, tuple[int, ...]] = {}
         self._event_cache: dict[str, tuple[str, int]] = {}
         self._event_objects: dict[str, discord.ScheduledEvent] = {}
@@ -79,6 +82,7 @@ class PlanManager:
         self._last_queue_notice: dict[int, str | None] = {}
         self._recently_expired_plans: dict[int, list[PugPlan]] = {}
         self.on_plan_state_changed: Callable[[int], Awaitable[None]] | None = None
+        self.get_queued_user_ids: Callable[[int], set[int]] | None = None
         self._ticker_task: asyncio.Task[None] | None = None
         self._started = False
         # Coalescing & rate-limit protection for simultaneous RSVP bursts
@@ -412,6 +416,16 @@ class PlanManager:
         if self._ticker_task is None or self._ticker_task.done():
             self._ticker_task = asyncio.create_task(self._ticker_loop())
 
+    def _clear_plan_caches(self, plan_id: str) -> None:
+        self._messages.pop(plan_id, None)
+        self._announcement_messages.pop(plan_id, None)
+        self._announcement_last_key.pop(plan_id, None)
+        self._fill_ping_messages.pop(plan_id, None)
+        self._fill_ping_last_content.pop(plan_id, None)
+        self._last_open_slots.pop(plan_id, None)
+        self._event_cache.pop(plan_id, None)
+        self._event_objects.pop(plan_id, None)
+
     async def _prune_deleted_poll_messages(self) -> None:
         """Close any persisted plans whose Discord poll message was deleted while offline."""
         changed_guilds: set[int] = set()
@@ -429,11 +443,7 @@ class PlanManager:
                     plan.closed = True
                     await self._delete_planned_event(guild, plan)
                     self.store.save_plan(plan)
-                    self._messages.pop(plan.plan_id, None)
-                    self._fill_ping_messages.pop(plan.plan_id, None)
-                    self._last_open_slots.pop(plan.plan_id, None)
-                    self._event_cache.pop(plan.plan_id, None)
-                    self._event_objects.pop(plan.plan_id, None)
+                    self._clear_plan_caches(plan.plan_id)
                 changed_guilds.add(guild.id)
             except discord.HTTPException:
                 pass
@@ -458,11 +468,7 @@ class PlanManager:
                 if guild is not None:
                     await self._delete_planned_event(guild, live_plan)
                 self.store.save_plan(live_plan)
-                self._messages.pop(live_plan.plan_id, None)
-                self._fill_ping_messages.pop(live_plan.plan_id, None)
-                self._last_open_slots.pop(live_plan.plan_id, None)
-                self._event_cache.pop(live_plan.plan_id, None)
-                self._event_objects.pop(live_plan.plan_id, None)
+                self._clear_plan_caches(live_plan.plan_id)
             await self._notify_plan_state_changed(guild_id)
 
     async def _find_blocking_active_plan(
@@ -485,11 +491,7 @@ class PlanManager:
                     await self._refresh_poll_message_locked(
                         guild, old_channel, live, now=now
                     )
-                self._messages.pop(live.plan_id, None)
-                self._fill_ping_messages.pop(live.plan_id, None)
-                self._last_open_slots.pop(live.plan_id, None)
-                self._event_cache.pop(live.plan_id, None)
-                self._event_objects.pop(live.plan_id, None)
+                self._clear_plan_caches(live.plan_id)
         return None
 
     @staticmethod
@@ -580,11 +582,7 @@ class PlanManager:
         if dirty:
             await self._refresh_poll_message_locked(guild, channel, plan, now=now)
             if plan.closed:
-                self._messages.pop(plan.plan_id, None)
-                self._fill_ping_messages.pop(plan.plan_id, None)
-                self._last_open_slots.pop(plan.plan_id, None)
-                self._event_cache.pop(plan.plan_id, None)
-                self._event_objects.pop(plan.plan_id, None)
+                self._clear_plan_caches(plan.plan_id)
             if decision is not None or plan.closed:
                 await self._notify_plan_state_changed(guild.id)
 
@@ -662,6 +660,188 @@ class PlanManager:
             self._messages.pop(plan.plan_id, None)
         except discord.HTTPException as exc:
             logger.warning("Failed to refresh poll %s: %s", plan.plan_id, exc)
+            return
+
+        await self._sync_announcement_message_locked(
+            guild, channel, plan, now=now
+        )
+        await self._sync_fill_ping_message_locked(
+            guild, channel, plan, now=now
+        )
+
+    async def _get_announcement_message(
+        self, channel: discord.TextChannel, plan: PugPlan
+    ) -> discord.Message | None:
+        if plan.announcement_message_id is None:
+            return None
+        cached = self._announcement_messages.get(plan.plan_id)
+        if cached is not None and getattr(cached, "id", None) == plan.announcement_message_id:
+            return cached
+        try:
+            msg = await channel.fetch_message(plan.announcement_message_id)
+        except discord.NotFound:
+            plan.announcement_message_id = None
+            self._announcement_messages.pop(plan.plan_id, None)
+            self._announcement_last_key.pop(plan.plan_id, None)
+            self.store.save_plan(plan)
+            return None
+        except discord.HTTPException as exc:
+            logger.warning(
+                "Could not fetch announcement message %s: %s",
+                plan.announcement_message_id,
+                exc,
+            )
+            return None
+        self._announcement_messages[plan.plan_id] = msg
+        return msg
+
+    async def _sync_announcement_message_locked(
+        self,
+        guild: discord.Guild,
+        channel: discord.TextChannel,
+        plan: PugPlan,
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Edit the confirmed-slot announcement message in place when its RSVPs change."""
+        if plan.announcement_message_id is None or plan.announced_slot_ts is None:
+            return
+        slot = plan.get_slot(plan.announced_slot_ts)
+        if slot is None:
+            return
+        key = (slot.timestamp, tuple(slot.rsvp_ids))
+        if self._announcement_last_key.get(plan.plan_id) == key:
+            return
+
+        current = time.time() if now is None else now
+        new_text = self._build_slot_announcement_text(
+            guild,
+            channel.id,
+            plan,
+            slot.timestamp,
+            within_reminder=False,
+            now=current,
+        )
+        msg = await self._get_announcement_message(channel, plan)
+        if msg is None:
+            return
+        if getattr(msg, "content", None) == new_text:
+            self._announcement_last_key[plan.plan_id] = key
+            return
+        try:
+            await msg.edit(
+                content=new_text,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            self._announcement_last_key[plan.plan_id] = key
+        except discord.NotFound:
+            plan.announcement_message_id = None
+            self._announcement_messages.pop(plan.plan_id, None)
+            self._announcement_last_key.pop(plan.plan_id, None)
+            self.store.save_plan(plan)
+        except discord.HTTPException as exc:
+            logger.warning(
+                "Failed to edit planner announcement message %s: %s",
+                plan.announcement_message_id,
+                exc,
+            )
+
+    async def _get_latest_fill_ping_message(
+        self, channel: discord.TextChannel, plan: PugPlan
+    ) -> discord.Message | None:
+        if not plan.fill_ping_message_ids:
+            return None
+        mid = plan.fill_ping_message_ids[-1]
+        for cached in self._fill_ping_messages.get(plan.plan_id, ()):
+            if getattr(cached, "id", None) == mid:
+                return cached
+        try:
+            msg = await channel.fetch_message(mid)
+        except discord.NotFound:
+            plan.fill_ping_message_ids = [
+                m for m in plan.fill_ping_message_ids if m != mid
+            ]
+            self._fill_ping_last_content.pop(plan.plan_id, None)
+            self.store.save_plan(plan)
+            return None
+        except discord.HTTPException as exc:
+            logger.warning(
+                "Could not fetch planner fill-ping message %s: %s", mid, exc
+            )
+            return None
+        bucket = self._fill_ping_messages.setdefault(plan.plan_id, [])
+        if all(getattr(m, "id", None) != mid for m in bucket):
+            bucket.append(msg)
+        return msg
+
+    async def _sync_fill_ping_message_locked(
+        self,
+        guild: discord.Guild,
+        channel: discord.TextChannel,
+        plan: PugPlan,
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Edit the active planner fill-ping message in place when RSVP counts change."""
+        if not plan.fill_ping_message_ids:
+            return
+        current = time.time() if now is None else now
+        target = (
+            plan.get_slot(plan.fill_ping_target_ts)
+            if plan.fill_ping_target_ts is not None
+            else None
+        )
+        if target is None:
+            target = plan.announced_slot() or plan.leading_open_slot(current)
+        if target is None:
+            return
+
+        role = find_role_by_name(guild, plan.ping_role_name)
+        close_others = (
+            plan.close_open_slots(target.timestamp, max_deficit=2, now=current)
+            if not plan.closed
+            and target.timestamp not in plan.started_slot_ts
+            and target.timestamp > current
+            and len(target.rsvp_ids) < plan.max_players
+            else []
+        )
+        new_text = self._format_fill_ping_message(
+            plan, target, close_others, role=role, now=current
+        )
+        if self._fill_ping_last_content.get(plan.plan_id) == new_text:
+            return
+
+        msg = await self._get_latest_fill_ping_message(channel, plan)
+        if msg is None:
+            return
+        if getattr(msg, "content", None) == new_text:
+            self._fill_ping_last_content[plan.plan_id] = new_text
+            return
+        try:
+            await msg.edit(
+                content=new_text,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            self._fill_ping_last_content[plan.plan_id] = new_text
+        except discord.NotFound:
+            mid = getattr(msg, "id", None)
+            if mid is not None:
+                plan.fill_ping_message_ids = [
+                    m for m in plan.fill_ping_message_ids if m != mid
+                ]
+                self._fill_ping_messages[plan.plan_id] = [
+                    m
+                    for m in self._fill_ping_messages.get(plan.plan_id, ())
+                    if getattr(m, "id", None) != mid
+                ]
+                self.store.save_plan(plan)
+            self._fill_ping_last_content.pop(plan.plan_id, None)
+        except discord.HTTPException as exc:
+            logger.warning(
+                "Failed to edit planner fill-ping message %s: %s",
+                getattr(msg, "id", "?"),
+                exc,
+            )
 
     def _pug_channel_mention(self, guild: discord.Guild, fallback_channel_id: int) -> str:
         ch_id = self.config.pug_channel_id or fallback_channel_id
@@ -931,11 +1111,7 @@ class PlanManager:
                         guild, channel, live_plan, now=current
                     )
                 if live_plan.closed:
-                    self._messages.pop(live_plan.plan_id, None)
-                    self._fill_ping_messages.pop(live_plan.plan_id, None)
-                    self._last_open_slots.pop(live_plan.plan_id, None)
-                    self._event_cache.pop(live_plan.plan_id, None)
-                    self._event_objects.pop(live_plan.plan_id, None)
+                    self._clear_plan_caches(live_plan.plan_id)
                 changed = True
 
         if changed:
@@ -1018,6 +1194,33 @@ class PlanManager:
             )
         return "\n".join(lines)[:2000]
 
+    def _get_queued_user_ids(self, guild_id: int) -> set[int]:
+        cb = self.get_queued_user_ids
+        if cb is None:
+            return set()
+        try:
+            return set(cb(guild_id))
+        except Exception as exc:
+            logger.debug("get_queued_user_ids callback error: %s", exc)
+            return set()
+
+    @staticmethod
+    def _allowed_mentions_for_users(
+        user_ids: list[int] | tuple[int, ...],
+        *,
+        exclude_ids: set[int] | frozenset[int] = frozenset(),
+    ) -> discord.AllowedMentions:
+        real_ids = [
+            discord.Object(id=uid)
+            for uid in user_ids
+            if uid > 0 and uid not in exclude_ids
+        ][:100]
+        return discord.AllowedMentions(
+            users=real_ids if real_ids else False,
+            roles=False,
+            everyone=False,
+        )
+
     async def _announce_slot_locked(
         self,
         guild: discord.Guild,
@@ -1033,17 +1236,23 @@ class PlanManager:
         text = self._build_slot_announcement_text(
             guild, channel.id, plan, slot_ts, within_reminder=within_reminder, now=now
         )
+        ann_slot = plan.get_slot(slot_ts)
+        rsvp_ids = list(ann_slot.rsvp_ids) if ann_slot is not None else []
 
         sent = await self._send_reply_or_channel(
             channel,
             plan,
             text,
-            allowed_mentions=discord.AllowedMentions(
-                users=True, roles=False, everyone=False
-            ),
+            allowed_mentions=self._allowed_mentions_for_users(rsvp_ids),
         )
         if sent is not None:
             plan.announcement_message_id = sent.id
+            self._announcement_messages[plan.plan_id] = sent
+            if ann_slot is not None:
+                self._announcement_last_key[plan.plan_id] = (
+                    slot_ts,
+                    tuple(ann_slot.rsvp_ids),
+                )
 
         self.store.save_plan(plan)
         await self._sync_planned_event(guild, channel, plan, now=now)
@@ -1077,19 +1286,19 @@ class PlanManager:
                 f"⏰ **{canon} PUG reminder** — starts <t:{slot_ts}:R> at <t:{slot_ts}:t>, "
                 f"join the queue in {pug_link} when you're ready."
             )
+        queued_ids = self._get_queued_user_ids(guild.id)
+        to_remind = [uid for uid in ann_slot.rsvp_ids if uid not in queued_ids]
         lines = [rem_line]
-        if ann_slot.rsvp_ids:
+        if to_remind:
             lines.append(
-                " ".join(plan.format_user_label(uid) for uid in ann_slot.rsvp_ids)
+                " ".join(plan.format_user_label(uid) for uid in to_remind)
             )
 
         await self._send_reply_or_channel(
             channel,
             plan,
             "\n".join(lines)[:2000],
-            allowed_mentions=discord.AllowedMentions(
-                users=True, roles=False, everyone=False
-            ),
+            allowed_mentions=self._allowed_mentions_for_users(to_remind),
         )
 
     # ------------------------------------------------------------------
@@ -1459,18 +1668,25 @@ class PlanManager:
                     within_reminder=within_reminder,
                     now=now,
                 )
+                ann_slot = live_plan.get_slot(slot_ts)
+                rsvp_ids = list(ann_slot.rsvp_ids) if ann_slot is not None else []
             sent = await self._send_reply_or_channel(
                 channel,
                 live_plan,
                 text,
-                allowed_mentions=discord.AllowedMentions(
-                    users=True, roles=False, everyone=False
-                ),
+                allowed_mentions=self._allowed_mentions_for_users(rsvp_ids),
             )
             if sent is not None:
                 async with self._lock_for(plan_id):
                     latest = self.store.get(plan_id) or live_plan
                     latest.announcement_message_id = sent.id
+                    self._announcement_messages[plan_id] = sent
+                    ann_slot = latest.get_slot(slot_ts)
+                    if ann_slot is not None:
+                        self._announcement_last_key[plan_id] = (
+                            slot_ts,
+                            tuple(ann_slot.rsvp_ids),
+                        )
                     self.store.save_plan(latest)
             async with self._event_lock_for(plan_id):
                 latest = self.store.get(plan_id) or live_plan
@@ -1549,10 +1765,22 @@ class PlanManager:
         close_others: list,
         *,
         role: discord.Role | None,
+        now: float | None = None,
     ) -> str:
         prefix = f"{role.mention} " if role is not None else ""
         canon = format_slot_canonical_time(target.timestamp, plan.tz)
         count = len(target.rsvp_ids)
+
+        if target.timestamp in plan.started_slot_ts:
+            return f"{prefix}✅ **{canon}** PUG started ({count}/{plan.max_players})"[:2000]
+        if count >= plan.max_players:
+            return (
+                f"{prefix}✅ **{canon}** PUG full ({count}/{plan.max_players}) — "
+                f"starts <t:{target.timestamp}:R> at <t:{target.timestamp}:t>"
+            )[:2000]
+        if plan.closed or (now is not None and target.timestamp <= now):
+            return f"{prefix}**{canon}** PUG poll closed ({count}/{plan.max_players})"[:2000]
+
         target_below_min = count < plan.min_rsvps
 
         if target_below_min:
@@ -1655,6 +1883,7 @@ class PlanManager:
 
         error_msg: str | None = None
         msg_text = ""
+        target_ts: int | None = None
         role: discord.Role | None = None
         old_fill_ids: list[int] = []
         old_fill_msgs: list[discord.Message] = []
@@ -1683,11 +1912,12 @@ class PlanManager:
                     )
                 else:
                     role = find_role_by_name(guild, plan.ping_role_name)
+                    target_ts = target.timestamp
                     close_others = plan.close_open_slots(
                         target.timestamp, max_deficit=2, now=now
                     )
                     msg_text = self._format_fill_ping_message(
-                        plan, target, close_others, role=role
+                        plan, target, close_others, role=role, now=now
                     )
                     old_fill_ids = list(plan.fill_ping_message_ids)
                     old_fill_msgs = list(self._fill_ping_messages.get(plan_id, ()))
@@ -1723,7 +1953,9 @@ class PlanManager:
             async with self._lock_for(plan_id):
                 live_plan = self.store.get(plan_id) or plan
                 live_plan.fill_ping_message_ids = [*remaining_old_ids, sent.id]
+                live_plan.fill_ping_target_ts = target_ts
                 self._fill_ping_messages[plan_id] = [*remaining_old_msgs, sent]
+                self._fill_ping_last_content[plan_id] = msg_text
                 self.store.save_plan(live_plan)
 
         if warn_missing_role:
@@ -1802,6 +2034,9 @@ class PlanManager:
             now = time.time()
             if slot_ts is None:
                 plan.set_announced_slot(None, now=now)
+                plan.announcement_message_id = None
+                self._announcement_messages.pop(plan.plan_id, None)
+                self._announcement_last_key.pop(plan.plan_id, None)
                 await self._delete_planned_event(guild, plan)
                 self.store.save_plan(plan)
                 await self._refresh_poll_message_locked(guild, channel, plan, now=now)
@@ -1893,11 +2128,7 @@ class PlanManager:
             await self._delete_planned_event(guild, plan)
             self.store.save_plan(plan)
             await self._refresh_poll_message_locked(guild, channel, plan, now=now)
-            self._messages.pop(plan.plan_id, None)
-            self._fill_ping_messages.pop(plan.plan_id, None)
-            self._last_open_slots.pop(plan.plan_id, None)
-            self._event_cache.pop(plan.plan_id, None)
-            self._event_objects.pop(plan.plan_id, None)
+            self._clear_plan_caches(plan.plan_id)
 
         await self._update_host_panel(interaction, "🔒 Poll closed.", view=None)
         await self._notify_plan_state_changed(guild.id)

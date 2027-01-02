@@ -1007,6 +1007,421 @@ async def test_queue_ping_for_fills_excludes_live_players_and_matches_auto_close
     assert planner.get_nearby_available_players(guild.id, now=slots[0] + 3600) is None
 
 
+async def test_planner_fill_ping_and_announcement_messages_edit_live_on_rsvp_changes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    tz = resolve_timezone("Australia/Sydney")
+    slots = parse_time_slots("8pm, 9pm", date(2026, 12, 29), tz)
+    now = slots[0] - 2 * 3600  # 6:00pm (well before 8pm)
+    monkeypatch.setattr("tf2_pug_bot.bot.planner_manager.time.time", lambda: now)
+
+    pugger_role = _make_role("Pugger", 555)
+    bot, guild, ann_channel, poll_msg, _ = _make_guild_and_channel(roles=[pugger_role])
+
+    replies: list[MagicMock] = []
+
+    async def _fake_reply(content: str = "", **kwargs):
+        msg = MagicMock(spec=discord.Message)
+        msg.id = 9100 + len(replies)
+        msg.content = content
+        msg.delete = AsyncMock()
+        msg._edits: list[tuple[str, discord.AllowedMentions | None]] = []
+
+        async def _fake_edit(**edit_kwargs):
+            if "content" in edit_kwargs:
+                msg.content = edit_kwargs["content"]
+            msg._edits.append((msg.content, edit_kwargs.get("allowed_mentions")))
+
+        msg.edit = AsyncMock(side_effect=_fake_edit)
+        replies.append(msg)
+        return msg
+
+    poll_msg.reply = AsyncMock(side_effect=_fake_reply)
+
+    cfg = BotConfig(
+        plans_file=tmp_path / "plans.json",
+        pug_channel_id=11,
+        planner_ping_role="Pugger",
+        planner_fill_ping_cooldown_minutes=15,
+    )
+    store = PugPlanStore(cfg.plans_file)
+    manager = PlanManager(bot, cfg, store)
+    manager._refresh_min_interval = 0.0
+    manager._event_sync_debounce = 0.0
+
+    plan = PugPlan.create(
+        guild_id=1,
+        channel_id=10,
+        creator_id=99,
+        slot_timestamps=slots,
+        max_players=4,
+        min_rsvps=3,
+        confident_rsvps=4,
+        now=now,
+    )
+    plan.message_id = poll_msg.id
+    plan.toggle_rsvp(1, slots[0], now=now)
+    plan.toggle_rsvp(2, slots[0], now=now)
+    plan.toggle_rsvp(1, slots[1], now=now)
+    store.save_plan(plan)
+    manager._messages[plan.plan_id] = poll_msg
+
+    def _inter(member) -> MagicMock:
+        inter = MagicMock(spec=discord.Interaction)
+        inter.user = member
+        inter.guild = guild
+        inter.channel = ann_channel
+        inter.response = MagicMock()
+        inter.response.is_done = MagicMock(return_value=False)
+        inter.response.send_message = AsyncMock()
+        inter.response.defer = AsyncMock()
+        inter.edit_original_response = AsyncMock()
+        return inter
+
+    host = _make_member(201, role_names=["Pug Hosts"])
+
+    # 1) Host pings for fills at 2/3 (below min_rsvps) with 9pm also close (1/3)
+    await manager.handle_call_for_fills(_inter(host), plan.plan_id)
+    assert len(replies) == 1
+    fill_msg = replies[0]
+    assert "**1 more** to confirm **8pm AEDT** PUG (2/3)" in fill_msg.content
+    assert "**9pm AEDT** (1/3, 2 more" in fill_msg.content
+    assert plan.fill_ping_target_ts == slots[0]
+
+    # 2) Player 3 RSVPs for 8pm -> fill ping edits live from 2/3 (to confirm) -> 3/4 (to fill) without re-pinging!
+    await manager.handle_slot_toggle(_inter(_make_member(3)), plan.plan_id, slots[0])
+    assert "**1 more** to fill **8pm AEDT** PUG (3/4)" in fill_msg.content
+    assert fill_msg._edits[-1][1].to_dict() == discord.AllowedMentions.none().to_dict()
+
+    # 3) Host confirms 8pm -> announcement sent at (3/4)
+    await manager.handle_host_select_time(_inter(host), plan.plan_id, slots[0])
+    assert len(replies) == 2
+    ann_msg = replies[1]
+    assert "🟢 **8pm AEDT PUG confirmed** (3/4)" in ann_msg.content
+    assert "<@1> <@2> <@3>" in ann_msg.content
+    assert ann_msg._edits == []
+
+    # 4) Player 4 RSVPs for 8pm -> BOTH announcement (4/4) and fill ping (full 4/4) edit live without re-pinging!
+    await manager.handle_slot_toggle(_inter(_make_member(4)), plan.plan_id, slots[0])
+    assert "🟢 **8pm AEDT PUG confirmed** (4/4)" in ann_msg.content
+    assert "<@4>" in ann_msg.content
+    assert ann_msg._edits[-1][1].to_dict() == discord.AllowedMentions.none().to_dict()
+    assert "✅ **8pm AEDT** PUG full (4/4)" in fill_msg.content
+    assert fill_msg._edits[-1][1].to_dict() == discord.AllowedMentions.none().to_dict()
+
+    # 5) Player 4 un-RSVPs -> BOTH announcement and fill ping revert back to 3/4 live!
+    await manager.handle_slot_toggle(_inter(_make_member(4)), plan.plan_id, slots[0])
+    assert "🟢 **8pm AEDT PUG confirmed** (3/4)" in ann_msg.content
+    assert "<@4>" not in ann_msg.content
+    assert "**1 more** to fill **8pm AEDT** PUG (3/4)" in fill_msg.content
+
+    # 6) PUG starts -> fill ping updates to started!
+    await manager.on_pug_started(guild, now=slots[0] - 600)
+    assert "✅ **8pm AEDT** PUG started (3/4)" in fill_msg.content
+    assert fill_msg._edits[-1][1].to_dict() == discord.AllowedMentions.none().to_dict()
+
+    await manager.close()
+
+
+async def test_queue_fill_ping_edits_live_across_joins_ready_up_revert_and_cancel(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from discord import app_commands
+
+    from tf2_pug_bot.bot.pug_cog import PugCog
+    from tf2_pug_bot.pug.history import PugHistoryStore
+    from tf2_pug_bot.pug.models import PugPhase
+    from tf2_pug_bot.serveme.client import ServemeClient
+    from tf2_pug_bot.serveme.rcon import SourceRconClient
+
+    tz = resolve_timezone("Australia/Sydney")
+    slots = parse_time_slots("8pm", date(2026, 12, 29), tz)
+    now = slots[0] - 600
+    monkeypatch.setattr("tf2_pug_bot.bot.planner_manager.time.time", lambda: now)
+    monkeypatch.setattr("tf2_pug_bot.bot.pug_cog.time.time", lambda: now)
+
+    pugger_role = _make_role("Pugger", 555)
+    bot, guild, ann_channel, poll_msg, _ = _make_guild_and_channel(
+        channel_id=10, pug_channel_id=11, roles=[pugger_role]
+    )
+    pug_channel = guild.get_channel(11)
+    guild.emojis = []
+    guild.get_member.return_value = None
+
+    def _make_tracked_msg(msg_id: int, content: str = "") -> MagicMock:
+        m = MagicMock(spec=discord.Message)
+        m.id = msg_id
+        m.content = content
+        m.delete = AsyncMock()
+        m._edits: list[tuple[str | None, discord.AllowedMentions | None]] = []
+
+        async def _fake_edit(**kwargs):
+            if "content" in kwargs:
+                m.content = kwargs["content"]
+            m._edits.append((kwargs.get("content"), kwargs.get("allowed_mentions")))
+
+        m.edit = AsyncMock(side_effect=_fake_edit)
+        return m
+
+    ann_sent: list[MagicMock] = []
+    pug_sent: list[MagicMock] = []
+
+    async def _ann_send(content: str = "", **kwargs):
+        m = _make_tracked_msg(8000 + len(ann_sent), content)
+        ann_sent.append(m)
+        return m
+
+    async def _pug_send(*args, **kwargs):
+        content = args[0] if args else kwargs.get("content", "")
+        m = _make_tracked_msg(7000 + len(pug_sent), content or "")
+        pug_sent.append(m)
+        return m
+
+    ann_channel.send = AsyncMock(side_effect=_ann_send)
+    pug_channel.send = AsyncMock(side_effect=_pug_send)
+
+    cfg = BotConfig(
+        team_size=2,
+        pug_channel_id=11,
+        announcements_channel_id=10,
+        plans_file=tmp_path / "plans.json",
+        planner_ping_role="Pugger",
+        planner_fill_ping_cooldown_minutes=0,
+        queue_expire_timeout=0,
+        auto_ready_timeout=0,
+        live_event_min_players=0,
+        mock_serveme=True,
+    )
+    store = PugPlanStore(cfg.plans_file)
+    planner = PlanManager(bot, cfg, store)
+    cog = PugCog(
+        bot=bot,
+        config=cfg,
+        serveme=ServemeClient(api_key=""),
+        rcon=SourceRconClient(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+        planner=planner,
+    )
+    cog._refresh_min_interval = 0.0
+
+    # Add one nearby poll player (99) so the queue fill ping includes a mentions line
+    plan = PugPlan.create(
+        guild_id=1,
+        channel_id=10,
+        creator_id=99,
+        slot_timestamps=slots,
+        now=now - 600,
+    )
+    plan.message_id = poll_msg.id
+    plan.toggle_rsvp(99, slots[0], now=now - 600)
+    store.save_plan(plan)
+
+    def _inter(member, ch=pug_channel) -> MagicMock:
+        inter = MagicMock(spec=discord.Interaction)
+        inter.user = member
+        inter.guild = guild
+        inter.channel = ch
+        inter.channel_id = ch.id
+        inter.type = discord.InteractionType.component
+        inter.response = MagicMock()
+        inter.response.is_done = MagicMock(return_value=False)
+        inter.response.send_message = AsyncMock()
+        inter.response.defer = AsyncMock()
+        inter.followup = MagicMock()
+        inter.followup.send = AsyncMock()
+        return inter
+
+    host = _make_member(201, is_admin=True, role_names=["Pug Hosts"])
+
+    state = await cog.open_new_queue(pug_channel)
+    for uid in (1, 2):
+        await cog.handle_join(_inter(_make_member(uid)), 11)
+
+    # 1) Ping for fills at 2/4
+    await cog.handle_queue_ping_for_fills(_inter(host), 11)
+    assert len(ann_sent) == 1
+    fill_msg = ann_sent[0]
+    assert fill_msg.content == "<@&555> **2 more** needed in <#11> (2/4)\n<@99>"
+
+    # 2) Player 3 joins -> fill ping updates live to 1 more (3/4) with AllowedMentions.none()
+    await cog.handle_join(_inter(_make_member(3)), 11)
+    assert fill_msg.content == "<@&555> **1 more** needed in <#11> (3/4)\n<@99>"
+    assert fill_msg._edits[-1][1].to_dict() == discord.AllowedMentions.none().to_dict()
+
+    # 3) Player 4 joins -> enters READY_UP -> fill ping updates to Queue full (4/4) — ready-up in progress
+    await cog.handle_join(_inter(_make_member(4)), 11)
+    assert state.session.phase == PugPhase.READY_UP
+    assert (
+        fill_msg.content
+        == "<@&555> ✅ **Queue full** in <#11> (4/4) — ready-up in progress\n<@99>"
+    )
+
+    # 4) Player 4 clicks Not Ready -> reverts to QUEUE (3/4) -> fill ping edits BACK to 1 more (3/4)!
+    await cog.handle_not_ready(_inter(_make_member(4)), 11)
+    assert state.session.phase == PugPhase.QUEUE
+    assert fill_msg.content == "<@&555> **1 more** needed in <#11> (3/4)\n<@99>"
+
+    # 5) Player 4 rejoins & all 4 ready -> enters CAPTAIN_VOLUNTEER -> fill ping marks PUG full — match starting and stops tracking
+    await cog.handle_join(_inter(_make_member(4)), 11)
+    for uid in (1, 2, 3, 4):
+        await cog.handle_ready(_inter(_make_member(uid)), 11)
+    assert state.session.phase == PugPhase.CAPTAIN_VOLUNTEER
+    assert (
+        fill_msg.content
+        == "<@&555> ✅ **PUG full** in <#11> (4/4) — match starting\n<@99>"
+    )
+    assert state.fill_pings == []
+
+    # 6) Next Queue fill ping updates when Next Queue promotes to single queue and when cancelled!
+    next_q = cog.channels[11]
+    await cog.handle_join(_inter(_make_member(10)), 11)
+    await cog.handle_queue_ping_for_fills(_inter(host), 11)
+    assert len(ann_sent) == 2
+    next_fill_msg = ann_sent[1]
+    assert next_fill_msg.content == "<@&555> **3 more** needed for next PUG in <#11> (1/4)"
+
+    # Cancel Current PUG -> Next Queue becomes single queue -> drops "for next PUG"!
+    await cog.cmd_cancel.callback(
+        cog,
+        _inter(host),
+        target=app_commands.Choice(name="Current PUG", value="live"),
+    )
+    assert next_fill_msg.content == "<@&555> **3 more** needed in <#11> (1/4)"
+    assert next_fill_msg._edits[-1][1].to_dict() == discord.AllowedMentions.none().to_dict()
+
+    # Cancel queue -> fill ping updates to Queue cancelled!
+    await cog.cmd_cancel.callback(cog, _inter(host), target=None)
+    assert next_fill_msg.content == "<@&555> Queue cancelled in <#11>."
+    assert next_q.fill_pings == []
+
+    await cog.cog_unload()
+
+
+async def test_pug_reminder_skips_players_already_in_queue(
+    tmp_path: Path,
+) -> None:
+    from tf2_pug_bot.bot.pug_cog import ChannelPugState, PugCog
+    from tf2_pug_bot.pug.engine import PugSession
+    from tf2_pug_bot.pug.history import PugHistoryStore
+    from tf2_pug_bot.pug.models import Player
+    from tf2_pug_bot.serveme.client import ServemeClient
+    from tf2_pug_bot.serveme.rcon import SourceRconClient
+
+    tz = resolve_timezone("Australia/Sydney")
+    slots = parse_time_slots("8pm", date(2026, 12, 29), tz)
+    bot, guild, ann_channel, poll_msg, _ = _make_guild_and_channel(
+        channel_id=10, pug_channel_id=11
+    )
+
+    replies: list[tuple[str, discord.AllowedMentions | None]] = []
+
+    async def _fake_reply(content: str = "", **kwargs):
+        msg = MagicMock(spec=discord.Message)
+        msg.id = 9200 + len(replies)
+        msg.content = content
+        msg.edit = AsyncMock()
+        msg.delete = AsyncMock()
+        replies.append((content, kwargs.get("allowed_mentions")))
+        return msg
+
+    poll_msg.reply = AsyncMock(side_effect=_fake_reply)
+
+    cfg = BotConfig(
+        team_size=2,
+        pug_channel_id=11,
+        announcements_channel_id=10,
+        plans_file=tmp_path / "plans.json",
+        planner_reminder_before_minutes=15,
+    )
+    store = PugPlanStore(cfg.plans_file)
+    planner = PlanManager(bot, cfg, store)
+    cog = PugCog(
+        bot=bot,
+        config=cfg,
+        serveme=ServemeClient(api_key=""),
+        rcon=SourceRconClient(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+        planner=planner,
+    )
+
+    # Players 1 & 2 are already in the #pugbot queue; players 3 & 4 are not
+    q_session = PugSession(team_size=2)
+    q_session.add_player(Player(1, "Queued1"))
+    q_session.add_player(Player(2, "Queued2"))
+    cog.channels[11] = ChannelPugState(session=q_session)
+
+    plan = PugPlan.create(
+        guild_id=1,
+        channel_id=10,
+        creator_id=99,
+        slot_timestamps=slots,
+        max_players=4,
+        min_rsvps=3,
+        confident_rsvps=4,
+        reminder_before_minutes=15,
+        now=slots[0] - 7200,
+    )
+    plan.message_id = poll_msg.id
+    for uid in (1, 2, 3, 4):
+        plan.toggle_rsvp(uid, slots[0], now=slots[0] - 7200)
+    plan.set_announced_slot(slots[0], reason="confident", now=slots[0] - 3600)
+    store.save_plan(plan)
+    planner._messages[plan.plan_id] = poll_msg
+
+    # 1) T-15m automatic reminder pings ONLY players 3 & 4 (not 1 & 2 who are already queued!)
+    await planner.run_tick(now=slots[0] - 900)
+    assert len(replies) == 1
+    rem_text, rem_mentions = replies[0]
+    assert "⏰ **8pm AEDT PUG in 15m**" in rem_text
+    assert "<@3>" in rem_text and "<@4>" in rem_text
+    assert "<@1>" not in rem_text and "<@2>" not in rem_text
+    assert rem_mentions is not None
+    assert [u.id for u in rem_mentions.users] == [3, 4]
+
+    # 2) If everyone who RSVPed is already in the queue, manual reminder pings nobody
+    q_session.add_player(Player(3, "Queued3"))
+    q_session.players[4] = Player(4, "Queued4")
+    await planner._send_reminder_locked(guild, ann_channel, plan, now=slots[0] - 600)
+    assert len(replies) == 2
+    quiet_text, quiet_mentions = replies[1]
+    assert "<@1>" not in quiet_text and "<@3>" not in quiet_text
+    assert quiet_mentions is not None
+    assert quiet_mentions.users is False
+
+    # 3) PUG confirmed announcement still pings all RSVPs (including queued players)
+    del q_session.players[4]
+    plan2 = PugPlan.create(
+        guild_id=1,
+        channel_id=10,
+        creator_id=99,
+        slot_timestamps=slots,
+        max_players=4,
+        min_rsvps=3,
+        confident_rsvps=4,
+        reminder_before_minutes=15,
+        now=slots[0] - 7200,
+    )
+    plan2.message_id = poll_msg.id
+    for uid in (1, 2, 3, 4):
+        plan2.toggle_rsvp(uid, slots[0], now=slots[0] - 7200)
+    store.save_plan(plan2)
+    planner._messages[plan2.plan_id] = poll_msg
+
+    await planner._announce_slot_locked(
+        guild, ann_channel, plan2, slots[0], reason="deadline", now=slots[0] - 600
+    )
+    assert len(replies) == 3
+    ann_text, ann_mentions = replies[2]
+    assert "🟢 **8pm AEDT PUG in 10m** (4/4)" in ann_text
+    assert "<@1>" in ann_text and "<@4>" in ann_text
+    assert ann_mentions is not None
+    assert [u.id for u in ann_mentions.users] == [1, 2, 3, 4]
+
+    await cog.cog_unload()
+
+
+
+
 
 
 

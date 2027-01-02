@@ -384,11 +384,13 @@ def test_close_open_slots_and_fill_ping_message_id_persistence(tmp_path: Path) -
     small_plan.toggle_rsvp(1, s7, now=now)
     assert [s.timestamp for s in small_plan.close_open_slots(s6, max_deficit=2, now=now)] == [s7]
 
-    # Persist & reload fill_ping_message_ids
+    # Persist & reload fill_ping_message_ids and fill_ping_target_ts
     plan.fill_ping_message_ids = [111, 222]
+    plan.fill_ping_target_ts = s7
     store.save_plan(plan)
     reloaded = PugPlanStore(store_path).get(plan.plan_id)
     assert reloaded is not None
     assert reloaded.fill_ping_message_ids == [111, 222]
+    assert reloaded.fill_ping_target_ts == s7
 
 

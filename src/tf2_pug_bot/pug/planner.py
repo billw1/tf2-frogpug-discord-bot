@@ -244,6 +244,7 @@ class PugPlan:
     started_slot_ts: list[int] = field(default_factory=list)
     fill_pinged_ids: list[int] = field(default_factory=list)
     fill_ping_message_ids: list[int] = field(default_factory=list)
+    fill_ping_target_ts: int | None = None
     last_fill_ping_at: int | None = None
     closed: bool = False
     created_at: int = field(default_factory=lambda: int(time.time()))
@@ -687,6 +688,7 @@ class PugPlan:
             "started_slot_ts": list(self.started_slot_ts),
             "fill_pinged_ids": list(self.fill_pinged_ids),
             "fill_ping_message_ids": list(self.fill_ping_message_ids),
+            "fill_ping_target_ts": self.fill_ping_target_ts,
             "last_fill_ping_at": self.last_fill_ping_at,
             "closed": self.closed,
             "created_at": self.created_at,
@@ -764,6 +766,11 @@ class PugPlan:
             started_slot_ts=started_slot_ts,
             fill_pinged_ids=fill_pinged_ids,
             fill_ping_message_ids=fill_ping_message_ids,
+            fill_ping_target_ts=(
+                int(data["fill_ping_target_ts"])
+                if data.get("fill_ping_target_ts") is not None
+                else None
+            ),
             last_fill_ping_at=(
                 int(data["last_fill_ping_at"])
                 if data.get("last_fill_ping_at") is not None

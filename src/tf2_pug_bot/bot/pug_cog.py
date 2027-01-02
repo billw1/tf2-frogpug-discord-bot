@@ -199,11 +199,21 @@ class _PhaseIOPlan:
 
 
 @dataclass
+class _QueueFillPing:
+    message: discord.Message
+    queue_channel_id: int
+    role_prefix: str
+    mentions_line: str | None = None
+    last_content: str = ""
+
+
+@dataclass
 class ChannelPugState:
     session: PugSession
     message: discord.Message | None = None
     ping_message: discord.Message | None = None
     stale_ping_messages: list[discord.Message] = field(default_factory=list)
+    fill_pings: list[_QueueFillPing] = field(default_factory=list)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     io_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     timer_task: asyncio.Task[None] | None = None
@@ -266,6 +276,7 @@ class PugCog(commands.Cog):
             bot, config, PugPlanStore(config.plans_file)
         )
         self.planner.on_plan_state_changed = self._refresh_guild_queue_embeds
+        self.planner.get_queued_user_ids = self._get_guild_queued_user_ids
         if log_listener is not None:
             self.log_listener: SrcdsLogListener | None = log_listener
         elif (
@@ -408,6 +419,22 @@ class PugCog(commands.Cog):
         )
         if created_live:
             await self.planner.on_live_event_started(channel.guild)
+
+    def _get_guild_queued_user_ids(self, guild_id: int) -> set[int]:
+        """Return user IDs currently in an active PUG queue (or Ready-Up) in `guild_id`."""
+        guild = self.bot.get_guild(guild_id)
+        queued: set[int] = set()
+        for ch_id, state in list(self.channels.items()):
+            if state.session.phase != PugPhase.QUEUE:
+                continue
+            if guild is None or guild.get_channel(ch_id) is not None:
+                queued.update(state.session.players.keys())
+        for ch_id, state in list(self.live_matches.items()):
+            if state.session.phase != PugPhase.READY_UP:
+                continue
+            if guild is None or guild.get_channel(ch_id) is not None:
+                queued.update(state.session.players.keys())
+        return queued
 
     async def _refresh_guild_queue_embeds(self, guild_id: int) -> None:
         """Refresh open QUEUE embeds in `guild_id` when planner state changes."""
@@ -1572,6 +1599,7 @@ class PugCog(commands.Cog):
             try:
                 await state.message.edit(**embed_kwargs)
                 state.last_edit_monotonic = time.monotonic()
+                await self._sync_queue_fill_pings_unlocked(state)
                 return
             except discord.HTTPException as exc:
                 logger.warning("Failed to edit PUG timer embed: %s", exc)
@@ -1625,6 +1653,7 @@ class PugCog(commands.Cog):
                         content=None, **embed_kwargs, view=view
                     )
                 state.last_edit_monotonic = time.monotonic()
+                await self._sync_queue_fill_pings_unlocked(state)
                 self._schedule_presence_sync(
                     channel,
                     fallback_session=state.session,
@@ -1654,6 +1683,7 @@ class PugCog(commands.Cog):
             await self._delete_or_track_stale_message(channel.id, old_message)
         state.message_is_v2 = False
         state.last_edit_monotonic = time.monotonic()
+        await self._sync_queue_fill_pings_unlocked(state)
         self._schedule_presence_sync(
             channel,
             fallback_session=state.session,
@@ -2510,6 +2540,9 @@ class PugCog(commands.Cog):
                     self._cancel_tasks(next_q)
                     next_q.session.phase = PugPhase.CANCELLED
                     next_q.phase_seq += 1
+                    if next_q.fill_pings:
+                        state.fill_pings.extend(next_q.fill_pings)
+                        next_q.fill_pings.clear()
                     if self.live_matches.get(channel.id) is state:
                         self.live_matches.pop(channel.id, None)
                     self.channels[channel.id] = state
@@ -4289,6 +4322,89 @@ class PugCog(commands.Cog):
                 return cid, st
         return None
 
+    @staticmethod
+    def _format_queue_fill_ping_text(
+        session: PugSession,
+        queue_channel_id: int,
+        *,
+        role_prefix: str,
+        mentions_line: str | None = None,
+    ) -> str:
+        count = len(session.players)
+        max_players = session.max_players
+        if session.phase == PugPhase.QUEUE:
+            if count < max_players:
+                needed = max_players - count
+                if session.defer_ready_up:
+                    headline = (
+                        f"{role_prefix}**{needed} more** needed for next PUG "
+                        f"in <#{queue_channel_id}> ({count}/{max_players})"
+                    )
+                else:
+                    headline = (
+                        f"{role_prefix}**{needed} more** needed "
+                        f"in <#{queue_channel_id}> ({count}/{max_players})"
+                    )
+            else:
+                headline = (
+                    f"{role_prefix}✅ **Next PUG queue full** "
+                    f"in <#{queue_channel_id}> ({count}/{max_players})"
+                )
+        elif session.phase == PugPhase.READY_UP:
+            headline = (
+                f"{role_prefix}✅ **Queue full** "
+                f"in <#{queue_channel_id}> ({max_players}/{max_players}) — ready-up in progress"
+            )
+        elif session.phase == PugPhase.CANCELLED:
+            headline = f"{role_prefix}Queue cancelled in <#{queue_channel_id}>."
+        else:
+            headline = (
+                f"{role_prefix}✅ **PUG full** "
+                f"in <#{queue_channel_id}> ({max_players}/{max_players}) — match starting"
+            )
+        if mentions_line:
+            return f"{headline}\n{mentions_line}"[:2000]
+        return headline[:2000]
+
+    async def _sync_queue_fill_pings_unlocked(
+        self, state: ChannelPugState
+    ) -> None:
+        """Edit tracked queue fill-ping messages in place so counts stay up to date."""
+        if not state.fill_pings:
+            return
+        terminal = state.session.phase not in (PugPhase.QUEUE, PugPhase.READY_UP)
+        remaining: list[_QueueFillPing] = []
+        for fp in list(state.fill_pings):
+            new_text = self._format_queue_fill_ping_text(
+                state.session,
+                fp.queue_channel_id,
+                role_prefix=fp.role_prefix,
+                mentions_line=fp.mentions_line,
+            )
+            if new_text == fp.last_content:
+                if not terminal:
+                    remaining.append(fp)
+                continue
+            try:
+                await fp.message.edit(
+                    content=new_text,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                fp.last_content = new_text
+                if not terminal:
+                    remaining.append(fp)
+            except discord.NotFound:
+                continue
+            except discord.HTTPException as exc:
+                logger.warning(
+                    "Failed to edit queue fill-ping message %s: %s",
+                    getattr(fp.message, "id", "?"),
+                    exc,
+                )
+                if not terminal:
+                    remaining.append(fp)
+        state.fill_pings = remaining
+
     async def handle_queue_ping_for_fills(
         self, interaction: discord.Interaction, channel_id: int | None = None
     ) -> None:
@@ -4323,7 +4439,6 @@ class PugCog(commands.Cog):
                 return
             count = len(state.session.players)
             max_players = state.session.max_players
-            is_next_queue = state.session.defer_ready_up
             exclude_ids = set(state.session.players.keys())
 
         live_state = self.live_matches.get(queue_ch_id)
@@ -4374,23 +4489,16 @@ class PugCog(commands.Cog):
 
         role = find_role_by_name(guild, self.config.planner_ping_role)
         prefix = f"{role.mention} " if role is not None else ""
-        needed = max_players - count
-        if is_next_queue:
-            msg_text = (
-                f"{prefix}**{needed} more** needed for next PUG "
-                f"in <#{queue_ch_id}> ({count}/{max_players})"
-            )
-        else:
-            msg_text = (
-                f"{prefix}**{needed} more** needed "
-                f"in <#{queue_ch_id}> ({count}/{max_players})"
-            )
+        msg_text = self._format_queue_fill_ping_text(
+            state.session, queue_ch_id, role_prefix=prefix
+        )
 
         nearby = self.planner.get_nearby_available_players(
             guild.id, now=now, exclude_ids=exclude_ids
         )
         pinged_count = 0
         included_all_ids: list[int] = []
+        mentions_line: str | None = None
         user_mentions: list[discord.Object] | bool = False
         if nearby is not None:
             budget = 2000 - len(msg_text) - 1
@@ -4407,7 +4515,8 @@ class PugCog(commands.Cog):
                 if uid > 0:
                     included_real_ids.append(uid)
             if included_labels:
-                msg_text += "\n" + " ".join(included_labels)
+                mentions_line = " ".join(included_labels)
+                msg_text += "\n" + mentions_line
                 pinged_count = len(included_labels)
                 if included_real_ids:
                     user_mentions = [
@@ -4415,7 +4524,7 @@ class PugCog(commands.Cog):
                     ]
 
         try:
-            await dest_channel.send(
+            sent_fill_msg = await dest_channel.send(
                 msg_text,
                 allowed_mentions=discord.AllowedMentions(
                     roles=[role] if role is not None else False,
@@ -4429,6 +4538,28 @@ class PugCog(commands.Cog):
                 ephemeral=True,
             )
             return
+
+        if sent_fill_msg is not None:
+            needs_immediate_sync = False
+            async with state.lock:
+                fp = _QueueFillPing(
+                    message=sent_fill_msg,
+                    queue_channel_id=queue_ch_id,
+                    role_prefix=prefix,
+                    mentions_line=mentions_line,
+                    last_content=msg_text,
+                )
+                state.fill_pings.append(fp)
+                latest_text = self._format_queue_fill_ping_text(
+                    state.session,
+                    queue_ch_id,
+                    role_prefix=prefix,
+                    mentions_line=mentions_line,
+                )
+                needs_immediate_sync = latest_text != msg_text
+            if needs_immediate_sync:
+                async with state.io_lock:
+                    await self._sync_queue_fill_pings_unlocked(state)
 
         self.planner.record_fill_ping(guild.id, now=now)
         if included_all_ids:
@@ -4614,6 +4745,7 @@ class PugCog(commands.Cog):
                 )
             async with state.io_lock:
                 await self._clear_ping(state)
+                await self._sync_queue_fill_pings_unlocked(state)
                 if (
                     interaction.channel.id in self.auto_reopen_channels
                     and state.message
@@ -4677,6 +4809,7 @@ class PugCog(commands.Cog):
         async with state.io_lock:
             await self._flush_stale_messages(interaction.channel.id)
             await self._clear_ping(state)
+            await self._sync_queue_fill_pings_unlocked(state)
             if reusable_msg is None:
                 if interaction.channel.id in self.auto_reopen_channels and state.message:
                     await self._delete_message_safely(
