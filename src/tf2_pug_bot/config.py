@@ -11,7 +11,7 @@ from typing import Any
 from dotenv import load_dotenv
 
 DEFAULT_MAP_POOL: tuple[str, ...] = (
-    "cp_steel_f12",
+    # "cp_steel_f12",
     "koth_ashville_final1",
     "koth_cascade_rc1a",
     "koth_product_final",

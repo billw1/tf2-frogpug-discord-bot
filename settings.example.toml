@@ -34,7 +34,7 @@ restricted_max_tadpoles = 4
 # Default [0.5, 0.75] = last map 0.50x, 2 games ago 0.75x, older/unplayed 1.00x.
 map_vote_recency_weights = [0.5, 0.75]
 maps = [
-    "cp_steel_f12",
+    # "cp_steel_f12",
     "koth_ashville_final1",
     "koth_cascade_rc1a",
     "koth_product_final",

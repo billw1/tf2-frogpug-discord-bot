@@ -169,7 +169,7 @@ async def test_map_vote_grid_layout_fits_discord_limits_and_keeps_prefixes(
     ]
     assert "pl_upward (1)" in labels
     assert "koth_product" in labels
-    assert "cp_steel" in labels
+    assert "cp_steel" not in labels
     assert "koth_ashville" in labels
 
     v2_grid = MapVoteGridLayoutView(
