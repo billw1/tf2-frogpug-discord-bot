@@ -316,6 +316,7 @@ class PugCog(commands.Cog):
         self._lobby_reminder_users: dict[int, list[int]] = {}
         self._lobby_reminder_messages: dict[int, discord.Message] = {}
         self._lobby_reminder_locks: dict[int, asyncio.Lock] = {}
+        self._stale_messages: dict[int, list[discord.Message]] = {}
 
     def _active_pug_is_live(self, channel_id: int) -> bool:
         active = self.live_matches.get(channel_id)
@@ -859,6 +860,8 @@ class PugCog(commands.Cog):
                     except discord.HTTPException:
                         pass
                     state.message = None
+        for ch_id in list(self._stale_messages.keys()):
+            await self._flush_stale_messages(ch_id)
         if self.config.lobby_voice_channel_id:
             vc = self.bot.get_channel(self.config.lobby_voice_channel_id)
             if isinstance(vc, discord.VoiceChannel):
@@ -1130,7 +1133,15 @@ class PugCog(commands.Cog):
         prev_state = self.channels.get(channel.id)
         if prev_state is not None and prev_state is not self.live_matches.get(channel.id):
             self._cancel_tasks(prev_state)
-            await self._clear_ping(prev_state)
+            async with prev_state.io_lock:
+                await self._clear_ping(prev_state)
+                if (
+                    prev_state.message is not None
+                    and prev_state.message is not reuse_message
+                ):
+                    await self._delete_message_safely(
+                        prev_state, channel_id=channel.id
+                    )
 
         try:
             draft_order = DraftOrder(self.config.draft_order)
@@ -1163,7 +1174,8 @@ class PugCog(commands.Cog):
             auto_ready_timeout=self.config.auto_ready_timeout,
         )
         state = ChannelPugState(session=session)
-        self.channels[channel.id] = state
+        if reuse_message is not None:
+            state.message = reuse_message
 
         class_emojis = resolve_class_emojis(channel.guild, self.config)
         embed = build_pug_embed(
@@ -1179,19 +1191,41 @@ class PugCog(commands.Cog):
         )
         state.view_phase = session.phase
         state.current_view = view
-        if reuse_message is not None:
-            try:
-                await reuse_message.edit(content=None, embed=embed, view=view)
-                state.message = reuse_message
-            except discord.HTTPException as exc:
-                logger.warning(
-                    "Failed to reuse queue message for Next Queue, sending new one: %s",
-                    exc,
-                )
+
+        async with state.io_lock:
+            self.channels[channel.id] = state
+            await self._flush_stale_messages(channel.id)
+            if reuse_message is not None:
+                try:
+                    await reuse_message.edit(content=None, embed=embed, view=view)
+                    state.message = reuse_message
+                except discord.HTTPException as exc:
+                    logger.warning(
+                        "Failed to reuse queue message for Next Queue, sending new one: %s",
+                        exc,
+                    )
+                    state.message = None
+                    if not isinstance(exc, discord.NotFound):
+                        await self._delete_or_track_stale_message(
+                            channel.id, reuse_message
+                        )
+                    if (
+                        state.session.phase == PugPhase.QUEUE
+                        and self.channels.get(channel.id) is state
+                    ):
+                        state.message = await channel.send(embed=embed, view=view)
+            else:
                 state.message = await channel.send(embed=embed, view=view)
-        else:
-            state.message = await channel.send(embed=embed, view=view)
-        state.last_edit_monotonic = time.monotonic()
+            state.last_edit_monotonic = time.monotonic()
+
+            if (
+                state.session.phase == PugPhase.CANCELLED
+                or self.channels.get(channel.id) is not state
+            ):
+                if state.message is not None:
+                    await self._delete_message_safely(state, channel_id=channel.id)
+                return state
+
         self._schedule_presence_sync(channel, fallback_session=session, urgent=True)
         self._schedule_queue_expiry(channel, state)
         return state
@@ -1211,6 +1245,7 @@ class PugCog(commands.Cog):
                 or state.phase_seq != plan.phase_seq
             ):
                 return
+            self._cancel_refresh(state)
             if self.channels.get(channel.id) is state:
                 self.channels.pop(channel.id, None)
             self.live_matches[channel.id] = state
@@ -1229,11 +1264,34 @@ class PugCog(commands.Cog):
         if should_open_next:
             async with state.io_lock:
                 await self._clear_ping(state)
-            await self.open_new_queue(
-                channel,
-                defer_ready_up=True,
-                reuse_message=reusable_msg,
-            )
+            async with state.lock:
+                still_active = (
+                    self.live_matches.get(channel.id) is state
+                    and state.session.phase
+                    not in (PugPhase.QUEUE, PugPhase.CANCELLED)
+                    and state.phase_seq == plan.phase_seq
+                    and channel.id not in self.channels
+                )
+            if still_active:
+                await self.open_new_queue(
+                    channel,
+                    defer_ready_up=True,
+                    reuse_message=reusable_msg,
+                )
+            elif reusable_msg is not None:
+                active_msgs = {
+                    s.message
+                    for s in (
+                        self.channels.get(channel.id),
+                        self.live_matches.get(channel.id),
+                    )
+                    if s is not None and s.message is not None
+                }
+                if reusable_msg not in active_msgs:
+                    await self._delete_or_track_stale_message(
+                        channel.id, reusable_msg
+                    )
+                return
 
         await self._apply_phase_io(channel, state, plan)
 
@@ -1242,9 +1300,12 @@ class PugCog(commands.Cog):
     ) -> None:
         """Delete the Next Queue message above the PUG and repost it at the bottom below LIVE."""
         async with queue_state.io_lock:
-            if queue_state.session.phase != PugPhase.QUEUE:
+            if (
+                queue_state.session.phase != PugPhase.QUEUE
+                or self.channels.get(channel.id) is not queue_state
+            ):
                 return
-            await self._delete_message_safely(queue_state)
+            await self._delete_message_safely(queue_state, channel_id=channel.id)
             queue_state.view_phase = None
             queue_state.current_view = None
             await self._refresh_message_unlocked(
@@ -1291,13 +1352,50 @@ class PugCog(commands.Cog):
         )
         return discord.File(io.BytesIO(png_bytes), filename=filename)
 
-    async def _delete_message_safely(self, state: ChannelPugState) -> None:
+    async def _delete_or_track_stale_message(
+        self, channel_id: int | None, msg: discord.Message
+    ) -> None:
+        if await self._try_delete_message(msg):
+            return
+        cid = channel_id or getattr(getattr(msg, "channel", None), "id", None)
+        if cid is not None:
+            bucket = self._stale_messages.setdefault(cid, [])
+            if all(existing is not msg for existing in bucket):
+                bucket.append(msg)
+
+    async def _flush_stale_messages(self, channel_id: int) -> None:
+        pending = self._stale_messages.get(channel_id)
+        if not pending:
+            return
+        active_msgs = {
+            s.message
+            for s in (
+                self.channels.get(channel_id),
+                self.live_matches.get(channel_id),
+            )
+            if s is not None and s.message is not None
+        }
+        remaining: list[discord.Message] = []
+        seen: set[int] = set()
+        for msg in list(pending):
+            key = id(msg)
+            if key in seen or msg in active_msgs:
+                continue
+            seen.add(key)
+            if not await self._try_delete_message(msg):
+                remaining.append(msg)
+        if remaining:
+            self._stale_messages[channel_id] = remaining
+        else:
+            self._stale_messages.pop(channel_id, None)
+
+    async def _delete_message_safely(
+        self, state: ChannelPugState, *, channel_id: int | None = None
+    ) -> None:
         if state.message is not None:
-            try:
-                await state.message.delete()
-            except discord.HTTPException:
-                pass
+            msg = state.message
             state.message = None
+            await self._delete_or_track_stale_message(channel_id, msg)
         state.message_is_v2 = False
         state.message_has_attachments = False
         state.v2_grid_filenames.clear()
@@ -1311,6 +1409,7 @@ class PugCog(commands.Cog):
         status_note: str | None = None,
         keep_view: bool = False,
         urgent_presence: bool = False,
+        expected_phase_seq: int | None = None,
     ) -> None:
         async with state.io_lock:
             await self._refresh_message_unlocked(
@@ -1319,6 +1418,7 @@ class PugCog(commands.Cog):
                 status_note=status_note,
                 keep_view=keep_view,
                 urgent_presence=urgent_presence,
+                expected_phase_seq=expected_phase_seq,
             )
 
     async def _refresh_message_unlocked(
@@ -1329,8 +1429,15 @@ class PugCog(commands.Cog):
         status_note: str | None = None,
         keep_view: bool = False,
         urgent_presence: bool = False,
+        expected_phase_seq: int | None = None,
     ) -> None:
         """Render and edit/send the PUG message. Caller must hold `state.io_lock`."""
+        await self._flush_stale_messages(channel.id)
+        if expected_phase_seq is not None:
+            if state.phase_seq != expected_phase_seq:
+                return
+            if state.session.phase == PugPhase.CANCELLED and state.message is None:
+                return
         class_emojis = resolve_class_emojis(channel.guild, self.config)
         expected_phase = state.session.phase
         prev_view_phase = state.view_phase
@@ -1404,7 +1511,7 @@ class PugCog(commands.Cog):
                         state.current_view = grid_view
 
             if state.message is not None:
-                await self._delete_message_safely(state)
+                await self._delete_message_safely(state, channel_id=channel.id)
 
             state.message = await channel.send(view=grid_view, files=grid_files)
             state.message_is_v2 = True
@@ -1420,7 +1527,7 @@ class PugCog(commands.Cog):
 
         # Leaving a Components V2 message for a standard embed phase requires a fresh message
         if state.message_is_v2:
-            await self._delete_message_safely(state)
+            await self._delete_message_safely(state, channel_id=channel.id)
 
         # Show compact winning-map + roll-marker result banner on BOOKING and LIVE embeds
         want_result_banner = (
@@ -1492,6 +1599,7 @@ class PugCog(commands.Cog):
             state.view_phase = state.session.phase
             state.current_view = view
 
+        old_message: discord.Message | None = None
         if state.message is not None:
             try:
                 if grid_file is not None:
@@ -1525,6 +1633,8 @@ class PugCog(commands.Cog):
                 return
             except discord.HTTPException as exc:
                 logger.warning("Failed to edit PUG message, sending new one: %s", exc)
+                if not isinstance(exc, discord.NotFound):
+                    old_message = state.message
                 if want_result_banner and grid_file is None:
                     grid_file = await self._build_map_result_banner_file(
                         state.session, filename="map_vote_result.png"
@@ -1540,6 +1650,8 @@ class PugCog(commands.Cog):
             state.message = await channel.send(**embed_kwargs, view=view)
             state.message_has_attachments = False
             state.result_banner_attached = False
+        if old_message is not None and old_message is not state.message:
+            await self._delete_or_track_stale_message(channel.id, old_message)
         state.message_is_v2 = False
         state.last_edit_monotonic = time.monotonic()
         self._schedule_presence_sync(
@@ -1677,6 +1789,7 @@ class PugCog(commands.Cog):
                         else None
                     )
                     urgent_now = state.refresh_urgent
+                    expected_phase_seq = state.phase_seq
                     state.refresh_dirty = False
                     state.refresh_urgent = False
                     state.refresh_keep_view = True
@@ -1690,6 +1803,7 @@ class PugCog(commands.Cog):
                     status_note=status_note,
                     keep_view=keep_view,
                     urgent_presence=urgent_now,
+                    expected_phase_seq=expected_phase_seq,
                 )
                 if first_pass_done is not None:
                     first_pass_done.set()
@@ -2421,7 +2535,7 @@ class PugCog(commands.Cog):
         if collapse_next_q and next_q is not None:
             async with next_q.io_lock:
                 await self._clear_ping(next_q)
-                await self._delete_message_safely(next_q)
+                await self._delete_message_safely(next_q, channel_id=channel.id)
         elif refresh_next_q and next_q is not None:
             await self._refresh_message(channel, next_q)
             if next_q.ping_message is not None or next_q.stale_ping_messages:
@@ -2721,7 +2835,10 @@ class PugCog(commands.Cog):
                 )
 
         # 5. Reposition existing held Next Queue to the bottom below LIVE (or open a fresh one)
-        if channel.id in self.live_matches:
+        if (
+            self.live_matches.get(channel.id) is state
+            and state.session.phase == PugPhase.LIVE
+        ):
             queue_state = self.channels.get(channel.id)
             if queue_state is not None and queue_state.session.phase == PugPhase.QUEUE:
                 await self._reposition_queue_to_bottom(channel, queue_state)
@@ -3328,6 +3445,7 @@ class PugCog(commands.Cog):
             class_emojis=resolve_class_emojis(channel.guild, self.config),
         )
         async with state.io_lock:
+            await self._flush_stale_messages(channel.id)
             await self._clear_ping(state)
             if state.message is not None:
                 try:
@@ -4500,7 +4618,9 @@ class PugCog(commands.Cog):
                     interaction.channel.id in self.auto_reopen_channels
                     and state.message
                 ):
-                    await self._delete_message_safely(state)
+                    await self._delete_message_safely(
+                        state, channel_id=interaction.channel.id
+                    )
                 else:
                     await self._refresh_message_unlocked(
                         interaction.channel, state, urgent_presence=True
@@ -4555,10 +4675,13 @@ class PugCog(commands.Cog):
         )
 
         async with state.io_lock:
+            await self._flush_stale_messages(interaction.channel.id)
             await self._clear_ping(state)
             if reusable_msg is None:
                 if interaction.channel.id in self.auto_reopen_channels and state.message:
-                    await self._delete_message_safely(state)
+                    await self._delete_message_safely(
+                        state, channel_id=interaction.channel.id
+                    )
                 else:
                     await self._refresh_message_unlocked(
                         interaction.channel, state, urgent_presence=True

@@ -3372,3 +3372,391 @@ async def test_sim_fill_does_not_auto_ready_simulated_players(tmp_path: Path) ->
 
     await cog.cog_unload()
 
+
+async def test_next_queue_join_during_slow_reuse_edit_never_spawns_duplicate_message(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import PugPhase
+
+    cfg = BotConfig(
+        team_size=2,
+        mock_serveme=True,
+        queue_expire_timeout=0,
+        auto_ready_timeout=0,
+        live_event_min_players=0,
+    )
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 820
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 8200
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+
+    sent_messages: list[MagicMock] = []
+    edit_started = asyncio.Event()
+    allow_edit_finish = asyncio.Event()
+    block_next_queue_edit = False
+
+    async def _fake_send(*args, **kwargs):
+        m = MagicMock(spec=discord.Message)
+        m.id = 9000 + len(sent_messages)
+        m.delete = AsyncMock()
+        m._send_args = args
+        m._send_kwargs = kwargs
+        m._edits: list[dict] = []
+
+        async def _fake_edit(**edit_kwargs):
+            embed = edit_kwargs.get("embed")
+            if (
+                block_next_queue_edit
+                and embed is not None
+                and (embed.title or "").startswith("Next Highlander PUG (0/")
+            ):
+                edit_started.set()
+                await allow_edit_finish.wait()
+            m._edits.append(edit_kwargs)
+
+        m.edit = AsyncMock(side_effect=_fake_edit)
+        sent_messages.append(m)
+        return m
+
+    channel.send = AsyncMock(side_effect=_fake_send)
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+    cog._refresh_min_interval = 0.0
+
+    pug_state = await cog.open_new_queue(channel)
+    original_msg = pug_state.message
+    assert original_msg is sent_messages[0]
+
+    for uid in (1, 2, 3):
+        await cog.handle_join(
+            _make_fake_interaction(channel, _make_fake_member(uid, f"P{uid}")),
+            channel.id,
+        )
+
+    # 4th player fills queue -> open_new_queue edits original_msg into "Next Highlander PUG (0/4)"
+    # Simulate a slow Discord 429 retry on that edit while a 5th player clicks Join!
+    block_next_queue_edit = True
+    fill_task = asyncio.create_task(
+        cog.handle_join(
+            _make_fake_interaction(channel, _make_fake_member(4, "P4")),
+            channel.id,
+        )
+    )
+    await asyncio.wait_for(edit_started.wait(), timeout=2.0)
+
+    # Player 5 clicks Join while open_new_queue is still awaiting original_msg.edit(...)
+    p5_task = asyncio.create_task(
+        cog.handle_join(
+            _make_fake_interaction(channel, _make_fake_member(5, "P5")),
+            channel.id,
+        )
+    )
+    await asyncio.sleep(0.05)
+
+    # Release the slow edit and wait for both handlers to finish
+    block_next_queue_edit = False
+    allow_edit_finish.set()
+    await asyncio.gather(fill_task, p5_task)
+
+    next_q = cog.channels[channel.id]
+    if next_q.refresh_task is not None:
+        await next_q.refresh_task
+
+    assert next_q is not pug_state
+    assert next_q.message is original_msg
+    assert list(next_q.session.players.keys()) == [5]
+
+    # No duplicate "Next Highlander PUG" message was ever sent!
+    next_pug_sends = [
+        m
+        for m in sent_messages
+        if m._send_kwargs.get("embed") is not None
+        and (m._send_kwargs["embed"].title or "").startswith("Next Highlander PUG")
+    ]
+    assert next_pug_sends == []
+
+    # Final edit on original_msg shows 1/4 (not clobbered back to 0/4)
+    assert original_msg._edits[-1]["embed"].title == "Next Highlander PUG (1/4)"
+
+    # When Ready-Up reverts to single queue (2 drop, 1 backfills -> 3/4), original_msg is deleted cleanly
+    pug_state.session.mark_ready(1)
+    pug_state.session.mark_ready(2)
+    await cog._on_ready_timeout(channel, pug_state)
+    assert channel.id not in cog.live_matches
+    assert cog.channels[channel.id] is pug_state
+    assert pug_state.session.phase == PugPhase.QUEUE
+    assert set(pug_state.session.players.keys()) == {1, 2, 5}
+    original_msg.delete.assert_awaited_once()
+
+    await cog.cog_unload()
+
+
+async def test_ready_up_revert_during_slow_next_queue_edit_deletes_reused_message(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import PugPhase
+
+    cfg = BotConfig(
+        team_size=2,
+        mock_serveme=True,
+        queue_expire_timeout=60,
+        auto_ready_timeout=0,
+        live_event_min_players=0,
+    )
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 821
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 8210
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+
+    edit_started = asyncio.Event()
+    allow_edit_finish = asyncio.Event()
+    block_next_queue_edit = False
+
+    async def _fake_send(*args, **kwargs):
+        m = MagicMock(spec=discord.Message)
+        m.delete = AsyncMock()
+
+        async def _fake_edit(**edit_kwargs):
+            embed = edit_kwargs.get("embed")
+            if (
+                block_next_queue_edit
+                and embed is not None
+                and (embed.title or "").startswith("Next Highlander PUG")
+            ):
+                edit_started.set()
+                await allow_edit_finish.wait()
+
+        m.edit = AsyncMock(side_effect=_fake_edit)
+        return m
+
+    channel.send = AsyncMock(side_effect=_fake_send)
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+
+    pug_state = await cog.open_new_queue(channel)
+    original_msg = pug_state.message
+
+    for uid in (1, 2, 3):
+        await cog.handle_join(
+            _make_fake_interaction(channel, _make_fake_member(uid, f"P{uid}")),
+            channel.id,
+        )
+
+    block_next_queue_edit = True
+    fill_task = asyncio.create_task(
+        cog.handle_join(
+            _make_fake_interaction(channel, _make_fake_member(4, "P4")),
+            channel.id,
+        )
+    )
+    await asyncio.wait_for(edit_started.wait(), timeout=2.0)
+
+    # While Next Queue edit is still in flight, Ready-Up reverts to single queue!
+    next_q = cog.channels[channel.id]
+    revert_task = asyncio.create_task(
+        cog.handle_not_ready(
+            _make_fake_interaction(channel, _make_fake_member(4, "P4")),
+            channel.id,
+        )
+    )
+    await asyncio.sleep(0.05)
+
+    block_next_queue_edit = False
+    allow_edit_finish.set()
+    await asyncio.gather(fill_task, revert_task)
+
+    assert channel.id not in cog.live_matches
+    assert cog.channels[channel.id] is pug_state
+    assert pug_state.session.phase == PugPhase.QUEUE
+    assert pug_state.session.defer_ready_up is False
+    assert set(pug_state.session.players.keys()) == {1, 2, 3}
+    # Reused message that was edited into "Next Highlander PUG" was immediately deleted!
+    original_msg.delete.assert_awaited_once()
+    assert next_q.message is None
+    assert next_q.timer_task is None
+
+    await cog.cog_unload()
+
+
+async def test_ready_up_revert_before_open_new_queue_does_not_overwrite_single_queue(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import PugPhase
+
+    cfg = BotConfig(
+        team_size=2,
+        mock_serveme=True,
+        queue_expire_timeout=0,
+        auto_ready_timeout=0,
+        live_event_min_players=0,
+    )
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 822
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 8220
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+    channel.send = AsyncMock(
+        side_effect=lambda *a, **kw: MagicMock(
+            spec=discord.Message, edit=AsyncMock(), delete=AsyncMock()
+        )
+    )
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+
+    clear_started = asyncio.Event()
+    allow_clear_finish = asyncio.Event()
+
+    async def _slow_clear_lobby_reminder(_channel_id: int) -> None:
+        clear_started.set()
+        await allow_clear_finish.wait()
+
+    cog._clear_lobby_reminder = _slow_clear_lobby_reminder  # type: ignore[method-assign]
+
+    pug_state = await cog.open_new_queue(channel)
+    original_msg = pug_state.message
+
+    for uid in (1, 2, 3):
+        await cog.handle_join(
+            _make_fake_interaction(channel, _make_fake_member(uid, f"P{uid}")),
+            channel.id,
+        )
+
+    fill_task = asyncio.create_task(
+        cog.handle_join(
+            _make_fake_interaction(channel, _make_fake_member(4, "P4")),
+            channel.id,
+        )
+    )
+    await asyncio.wait_for(clear_started.wait(), timeout=2.0)
+
+    # Ready-Up reverts BEFORE open_new_queue even runs!
+    await cog._on_ready_timeout(channel, pug_state)
+    allow_clear_finish.set()
+    await fill_task
+
+    assert channel.id not in cog.live_matches
+    assert cog.channels[channel.id] is pug_state
+    assert pug_state.session.phase == PugPhase.QUEUE
+    assert pug_state.session.defer_ready_up is False
+    # Old reusable message was deleted rather than turned into a stale Next Queue!
+    original_msg.delete.assert_awaited_once()
+
+    await cog.cog_unload()
+
+
+async def test_failed_next_queue_delete_on_revert_is_retried_and_cleaned_up(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import discord
+
+    from tf2_pug_bot.pug.models import PugPhase
+
+    cfg = BotConfig(
+        team_size=2,
+        mock_serveme=True,
+        queue_expire_timeout=0,
+        auto_ready_timeout=0,
+        live_event_min_players=0,
+    )
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 823
+    channel.name = "pugbot"
+    channel.guild = MagicMock()
+    channel.guild.id = 8230
+    channel.guild.emojis = []
+    channel.guild.get_channel.return_value = None
+    channel.guild.get_member.return_value = None
+    channel.send = AsyncMock(
+        side_effect=lambda *a, **kw: MagicMock(
+            spec=discord.Message, edit=AsyncMock(), delete=AsyncMock()
+        )
+    )
+
+    cog = PugCog(
+        bot=MagicMock(),
+        config=cfg,
+        serveme=MagicMock(close=AsyncMock()),
+        rcon=MagicMock(),
+        history=PugHistoryStore(tmp_path / "history.json"),
+    )
+
+    pug_state = await cog.open_new_queue(channel)
+    for uid in (1, 2, 3, 4):
+        await cog.handle_join(
+            _make_fake_interaction(channel, _make_fake_member(uid, f"P{uid}")),
+            channel.id,
+        )
+
+    next_q = cog.channels[channel.id]
+    next_q_msg = next_q.message
+    assert next_q_msg is not None
+
+    # Simulate a transient Discord error on the first delete attempt
+    delete_attempts = 0
+
+    async def _flaky_delete() -> None:
+        nonlocal delete_attempts
+        delete_attempts += 1
+        if delete_attempts == 1:
+            raise RuntimeError("transient Discord 503")
+
+    next_q_msg.delete = AsyncMock(side_effect=_flaky_delete)
+
+    await cog.handle_not_ready(
+        _make_fake_interaction(channel, _make_fake_member(4, "P4")),
+        channel.id,
+    )
+
+    assert channel.id not in cog.live_matches
+    assert cog.channels[channel.id] is pug_state
+    assert pug_state.session.phase == PugPhase.QUEUE
+    # 1st attempt failed during collapse; 2nd attempt succeeded immediately during _apply_phase_io refresh!
+    assert delete_attempts == 2
+    assert channel.id not in cog._stale_messages
+
+    await cog.cog_unload()
+
+
